@@ -3149,8 +3149,16 @@ namespace {
 
     ~VulkanTimestampTimer() {
       // Cached fixtures must release their command buffers before the pool.
+      packedScalarAttentionResources.reset();
       dualGemmResources.reset();
       vkDestroyCommandPool(device->device, commandPool, nullptr);
+    }
+
+    auto keepPackedScalarAttentionResourcesForPass(bool enabled) {
+      return makeScopeGuard([this, enabled]() {
+        if(enabled)
+          packedScalarAttentionResources.reset();
+      });
     }
 
     bool isUsable() const {
@@ -3166,7 +3174,8 @@ namespace {
       vector<float>& readback,
       double& errorProp,
       string& error,
-      vector<float>* cpuReference = nullptr
+      vector<float>* cpuReference = nullptr,
+      bool reusePackedScalarAttention = false
     ) {
       errorProp = numeric_limits<double>::quiet_NaN();
       if(!isUsable()) {
@@ -3244,7 +3253,16 @@ namespace {
         return false;
       }
 
-      ReusableResources resources(device, commandPool);
+      // Scalar Attention changes only the shader's tiling within a candidate pass.
+      const bool packedScalarAttention = plan.kernelName == "transformerScaleDotProduct" &&
+        !comparesScalarAndCooperativeAttention(context, config);
+      const bool reusePackedResources = packedScalarAttention && reusePackedScalarAttention;
+      auto packedResources = reusePackedResources ? std::move(packedScalarAttentionResources) : nullptr;
+      const bool reusePackedInputs = packedResources != nullptr && cpuReference == nullptr;
+      if(reusePackedResources && packedResources == nullptr)
+        packedResources = std::make_unique<ReusableResources>(device, commandPool);
+      ReusableResources localResources(device, commandPool);
+      ReusableResources& resources = packedResources != nullptr ? *packedResources : localResources;
       activeResources = &resources;
       const auto activeResourcesGuard = makeScopeGuard([&]() { activeResources = nullptr; });
 
@@ -3281,9 +3299,6 @@ namespace {
         std::max(1, context.modelInfo.transformerNumHeads), std::max(1, context.modelInfo.transformerNumKVHeads),
         std::max(1, context.modelInfo.transformerAttentionInChannels)
       };
-      // Keep the same inputs on both sides of a scalar/cooperative comparison.
-      const bool packedScalarAttention = plan.kernelName == "transformerScaleDotProduct" &&
-        !comparesScalarAndCooperativeAttention(context, config);
       const auto& attentionCases = context.modelInfo.attentionShapes;
       const size_t attentionCaseCount = packedScalarAttention ? std::max(size_t(1), attentionCases.size()) : 1;
       const auto attentionShapeAt = [&](size_t index) -> const AttentionShape& {
@@ -3675,6 +3690,12 @@ namespace {
           return false;
         return config.vulkan.shouldUseFP16Storage;
       };
+      constexpr size_t attentionValidationRuns = 6;
+      const bool packedAttentionHalf = packedScalarAttention && halfBinding(pipelines[0], 3);
+      const size_t packedAttentionElementBytes = packedAttentionHalf ? sizeof(half_t) : sizeof(float);
+      const size_t packedAttentionOutputStride = vk_helper::roundUpToMultiple(
+        attentionOutputElements * packedAttentionElementBytes, size_t(4)
+      );
       const size_t gemmOutputBytes = isGemm ? gemmOutputElements *
         (halfBinding(pipelines[0], outputBinding(pipelines[0])) ? sizeof(half_t) : sizeof(float)) : 0;
       const size_t filterBytes = filterCopies > 1 ? gemmBindingElements[1] *
@@ -3861,6 +3882,8 @@ namespace {
       };
       size_t tuningBufferIndex = 0;
       for(const Pipeline* pipeline: pipelines) {
+        if(reusePackedInputs)
+          break;
         for(uint32_t binding = 0; binding < pipeline->bindingCount; binding++) {
           const bool isOutput = binding == outputBinding(pipeline);
           const bool useHalf = halfBinding(pipeline, binding);
@@ -3874,7 +3897,7 @@ namespace {
             continue;
           }
           const bool packedInput = packedScalarAttention && binding == 0;
-          const bool upload = !(isGPool || isGemm) || !isOutput;
+          const bool upload = !(isGPool || isGemm || packedScalarAttention) || !isOutput;
           size_t elements = scratchBytes / sizeof(float);
           if(isGPool)
             elements = gpoolBindingElements[binding];
@@ -3882,6 +3905,14 @@ namespace {
             elements = gemmBindingElements[binding];
           else if(packedInput)
             elements = attentionPackedElements;
+          else if(packedScalarAttention) {
+            if(isOutput)
+              elements = attentionOutputElements;
+            else if(binding == 4)
+              elements = batchSize * xySize;
+            else
+              elements = 1;  // Unused RoPE binding in the pre-rotated path.
+          }
           else if(isPointwise) {
             const int channels = pipeline->name.find("transformer_swiglu") == 0
               ? maxCaseChannels(swiGLUCases, swiGLUChannels) : maxCaseChannels(channelCases, trunkChannels);
@@ -3890,6 +3921,8 @@ namespace {
           else if(winogradTransform)
             elements = (binding == 0) == winogradInput ? winogradSpatialElements(maxConvChannels)
               : winogradTransformedElements(maxConvChannels);
+          if(packedScalarAttention && useHalf)
+            elements = vk_helper::roundUpToMultiple(elements, size_t(2));
           vector<float> data(upload ? elements : 0, 0.0f);
           Rand rand(openCLWinogradInputs && binding < 2
             ? string(binding == 0 ? "tuneHGemmWmma3x3Input" : "tuneHGemmWmma3x3Filter")
@@ -4051,8 +4084,6 @@ namespace {
                   data[i] = static_cast<float>(rand.nextDouble());
               }
               else {
-                for(float& value: data)
-                  value = static_cast<float>(rand.nextDouble());
                 // Masks and their sums describe a fully valid board.
                 const bool mask =
                   (name.find("transformer_scale_dot_product") == 0 && binding == 4) ||
@@ -4062,7 +4093,6 @@ namespace {
                   (name.find("value_head_pool_channels") == 0 && binding == 2) ||
                   (name.find("transformer_spatial_rms_norm_apply") == 0 && binding == 5);
                 if(mask) {
-                  std::fill(data.begin(), data.end(), 0.0f);
                   const int maskBatchSize = std::max(1, context.batchSize);
                   for(int n = 0; n < maskBatchSize; n++)
                     std::fill(data.begin() + static_cast<size_t>(n) * xySize,
@@ -4077,11 +4107,12 @@ namespace {
                   }
                 }
                 else if(maskSum) {
-                  std::fill(data.begin(), data.end(), 0.0f);
                   std::fill(data.begin(), data.begin() + batchSize, static_cast<float>(logicalXYSize));
                 }
-                else if(name.find("transformer_rms_norm") == 0 && binding == 3)
-                  std::fill(data.begin(), data.end(), 0.0f);
+                else if(!(name.find("transformer_rms_norm") == 0 && binding == 3)) {
+                  for(float& value: data)
+                    value = static_cast<float>(rand.nextDouble());
+                }
               }
             }
           }
@@ -4098,9 +4129,9 @@ namespace {
           if(tuningBufferIndex == tuningBuffers.size())
             tuningBuffers.push_back(nullptr);
           size_t bufferBytes = scratchBytes;
-          if(isGPool || isGemm)
+          if(isGPool || isGemm || packedScalarAttention)
             bufferBytes = elements * (useHalf ? sizeof(half_t) : sizeof(float));
-          else if(packedInput || isPointwise || winogradTransform)
+          else if(isPointwise || winogradTransform)
             bufferBytes = initialBytes;
           if(binding == 1 && filterCopies > 1)
             bufferBytes += (filterCopies - 1) * filterStride;
@@ -4467,7 +4498,7 @@ namespace {
       if(!isGemm && cpuReference != nullptr) {
         const int numValidationRepeats =
           plan.kernelName == "gPool" ? 10 :
-          isTransformerAttentionTuner(plan.kernelName) ? 6 :
+          isTransformerAttentionTuner(plan.kernelName) ? static_cast<int>(attentionValidationRuns) :
           plan.kernelName == "pointwise" || plan.kernelName == "addChannelBiases" ||
           plan.kernelName == "transformerRMSNorm" ||
           plan.kernelName == "spatialRMSNorm" ? 10 : 1;
@@ -4528,8 +4559,14 @@ namespace {
            "global pooling validation buffer"))
           return false;
       }
+      else if(packedScalarAttention) {
+        if(!ensureReadbackBuffer(resources.attentionReadbackBuffer, packedAttentionOutputStride * attentionValidationRuns,
+           result, error, "attention readback buffer"))
+          return false;
+      }
       else if(isTransformerAttentionTuner(plan.kernelName)) {
-        if(!ensureBuffers(attentionValidationBuffers, 6, scratchBytes, result, error, "attention validation buffer"))
+        if(!ensureBuffers(attentionValidationBuffers, attentionValidationRuns, scratchBytes, result, error,
+           "attention validation buffer"))
           return false;
       }
       else if(isGemm) {
@@ -5100,7 +5137,7 @@ namespace {
         );
       };
       // These tuners initialize every consumed element by upload, dispatch or snapshot copy.
-      if(!isGPool && !isGemm && !isPointwise && !winogradTransform)
+      if(!isGPool && !isGemm && !isPointwise && !winogradTransform && !packedScalarAttention)
         for(VulkanBuffer* buffer: tuningBuffers)
           if(buffer != nullptr)
             zeroBuffer(buffer);
@@ -5144,6 +5181,7 @@ namespace {
           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
       }
       if(isTransformerAttentionTuner(plan.kernelName)) {
+        // Start each candidate with a fresh output for correctness validation.
         VulkanBuffer* outputBuffer = tuningBuffers[outputBinding(pipelines[0])];
         vk_helper::barrierCommandBufferForBuffer(
           commandBuffer, outputBuffer,
@@ -5373,27 +5411,35 @@ namespace {
           );
         }
         else if(
-          isTransformerAttentionTuner(plan.kernelName) && timedRepeat < attentionValidationBuffers.size()
+          isTransformerAttentionTuner(plan.kernelName) && timedRepeat < attentionValidationRuns
         ) {
           const Pipeline* attentionPipeline = pipelines[0];
           const uint32_t binding = outputBinding(attentionPipeline);
           VulkanBuffer* outputBuffer = tuningBuffers[binding];
-          const VkDeviceSize outputBytes = attentionOutputElements *
-            (halfBinding(attentionPipeline, binding) ? sizeof(half_t) : sizeof(float));
+          VulkanBuffer* validationBuffer = packedScalarAttention
+            ? resources.attentionReadbackBuffer : attentionValidationBuffers[timedRepeat];
           vk_helper::barrierCommandBufferForBuffer(
             commandBuffer, outputBuffer,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT
           );
           VkBufferCopy copyRegion = {};
-          copyRegion.size = outputBytes;
+          if(packedScalarAttention) {
+            const size_t outputElements = attentionOutputElementsForRun(plan.warmupRuns + timedRepeat);
+            copyRegion.size = vk_helper::roundUpToMultiple(outputElements * packedAttentionElementBytes, size_t(4));
+            copyRegion.dstOffset = timedRepeat * packedAttentionOutputStride;
+          }
+          else {
+            copyRegion.size = attentionOutputElements * (halfBinding(attentionPipeline, binding) ? sizeof(half_t) : sizeof(float));
+          }
           vkCmdCopyBuffer(
-            commandBuffer, outputBuffer->buffer, attentionValidationBuffers[timedRepeat]->buffer, 1, &copyRegion
+            commandBuffer, outputBuffer->buffer, validationBuffer->buffer, 1, &copyRegion
           );
           vk_helper::barrierCommandBufferForBuffer(
-            commandBuffer, attentionValidationBuffers[timedRepeat],
+            commandBuffer, validationBuffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT
+            packedScalarAttention ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+            packedScalarAttention ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT
           );
           vk_helper::barrierCommandBufferForBuffer(
             commandBuffer, outputBuffer,
@@ -5651,15 +5697,22 @@ namespace {
         cleanup();
         return true;
       }
-      if(isTransformerAttentionTuner(plan.kernelName) && !attentionValidationBuffers.empty()) {
+      if(isTransformerAttentionTuner(plan.kernelName)) {
         const Pipeline* attentionPipeline = pipelines[0];
         const uint32_t binding = outputBinding(attentionPipeline);
         const bool useFP16 = halfBinding(attentionPipeline, binding);
         const VkDeviceSize outputBytes = attentionOutputElements * (useFP16 ? sizeof(half_t) : sizeof(float));
         vector<size_t> outputCounts;
-        for(size_t repeat = 0; repeat < attentionValidationBuffers.size(); repeat++)
+        for(size_t repeat = 0; repeat < attentionValidationRuns; repeat++)
           outputCounts.push_back(attentionOutputElementsForRun(plan.warmupRuns + repeat));
-        if(!readAttentionValidationBuffers(
+        if(packedScalarAttention) {
+          if(!readAttentionOutputs(packedAttentionOutputStride, outputCounts, useFP16, readback, result, error))
+            return false;
+          // Keep the uploaded inputs only after the submissions and readback succeeded.
+          if(reusePackedResources)
+            packedScalarAttentionResources = std::move(packedResources);
+        }
+        else if(!readAttentionValidationBuffers(
           attentionValidationBuffers, outputBytes, outputCounts, useFP16, readback, result, error
         ))
           return false;
@@ -6402,6 +6455,7 @@ namespace {
     };
 
     ReusableResources* activeResources = nullptr;
+    unique_ptr<ReusableResources> packedScalarAttentionResources;
     // Used only by the timer scoped to one fused-FFN tuning pass.
     unique_ptr<ReusableResources> dualGemmResources;
     vector<int> dualGemmFixtureKey;
@@ -6564,6 +6618,18 @@ namespace {
         return false;
       }
 
+      return readAttentionOutputs(stride, outputCounts, useFP16, readback, result, error);
+    }
+
+    bool readAttentionOutputs(
+      VkDeviceSize stride,
+      const vector<size_t>& outputCounts,
+      bool useFP16,
+      vector<float>& readback,
+      VkResult& result,
+      string& error
+    ) {
+      const VkDeviceSize totalBytes = stride * outputCounts.size();
       void* mappedData = nullptr;
       result = vmaMapMemory(
         device->allocator,
@@ -6583,7 +6649,7 @@ namespace {
       readback.clear();
       readback.reserve(std::accumulate(outputCounts.begin(), outputCounts.end(), size_t(0)));
       const unsigned char* raw = static_cast<const unsigned char*>(mappedData);
-      for(size_t i = 0; i < validationBuffers.size(); i++) {
+      for(size_t i = 0; i < outputCounts.size(); i++) {
         const void* source = raw + stride * i;
         if(useFP16) {
           const half_t* halves = static_cast<const half_t*>(source);
@@ -7154,6 +7220,7 @@ namespace {
       return measurements;
     }
     VulkanTimestampTimer& timer = *context.timer;
+    const auto packedResourcesGuard = timer.keepPackedScalarAttentionResourcesForPass(checkReference);
 
     unique_ptr<vk_shader::ComputePipelines> localPipelines;
     if(sharedPipelines == nullptr) {
@@ -7225,7 +7292,8 @@ namespace {
         string error;
         const bool measured = timer.measure(
           targets, candidate, context, plan, callsPerSecond, readback, errorProp, error,
-          referenceReadback.empty() && usesCpuReference(Tuner::name()) ? &cpuReference : nullptr
+          referenceReadback.empty() && usesCpuReference(Tuner::name()) ? &cpuReference : nullptr,
+          checkReference
         );
         if(context.device->deviceLossStage.load() != nullptr)
           requireTuningDevice(context, Tuner::name() + " " + describeTuningParams(Tuner::name(), candidate), error);
