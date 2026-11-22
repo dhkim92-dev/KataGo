@@ -1710,6 +1710,10 @@ struct LocalDimHash {
       int MODE = 0; // 0: legacy, 1: cached shared reduction, 2: cached subgroup reduction
 
       bool isValid() const;
+      bool operator==(const TransformerRMSNormTuneParms& other) const {
+        return WG_C_SIZE == other.WG_C_SIZE && WG_XY_SIZE == other.WG_XY_SIZE &&
+          C_PER_THREAD == other.C_PER_THREAD && MODE == other.MODE;
+      }
     };
 
     bool canUseTransformerRMSNormSubgroup(const VulkanDeviceInfo& deviceInfo, const TransformerRMSNormTuneParms& params);
@@ -1746,6 +1750,7 @@ struct LocalDimHash {
     enum class TransformerXgemmRole { QKV, AttentionOutput, FFNInput, FFNOutput, Common };
     constexpr size_t TRANSFORMER_XGEMM_ROLE_COUNT = static_cast<size_t>(TransformerXgemmRole::Common);
     enum class TuningState : uint8_t { Pending = 0, Complete = 1, Inherited = 2 };
+    enum class ResidualPreNormChoice : uint8_t { Inherited = 0, Tuned = 1, Disabled = 2 };
 
     struct VulkanTuningProfile {
       AddChannelBiasesNCHWTuneParams addChannelBiases;
@@ -1768,7 +1773,13 @@ struct LocalDimHash {
       TransformerCooperativeMatrixTuneParams transformerCooperativeMatrixNHWC;
       TransformerRMSNormTuneParms rmsNorm;
       TransformerRMSNormTuneParms transformerPreNorm;
+      TransformerRMSNormTuneParms transformerResidualPreNorm;
+      ResidualPreNormChoice residualPreNormChoice = ResidualPreNormChoice::Inherited;
       TransformerSpatialRmsNormTuneParams spatialRMSNorm;
+
+      const TransformerRMSNormTuneParms& residualPreNormParams() const {
+        return residualPreNormChoice == ResidualPreNormChoice::Tuned ? transformerResidualPreNorm : transformerPreNorm;
+      }
 
       bool isValid() const;
 

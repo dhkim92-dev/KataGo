@@ -2859,7 +2859,8 @@ struct TransformerRMSNormLayer {
       handle->nnXLen * handle->nnYLen,
       channelsPadded,
       epsilon,
-      useNHWC ? handle->tuneParams.transformerPreNorm : handle->tuneParams.rmsNorm,
+      consumeResidual ? handle->tuneParams.residualPreNormParams() :
+        useNHWC ? handle->tuneParams.transformerPreNorm : handle->tuneParams.rmsNorm,
       &res,
       consumeResidual
     );

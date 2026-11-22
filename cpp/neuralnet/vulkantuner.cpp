@@ -1087,7 +1087,8 @@ bool VulkanTuningProfile::isValid() const {
          transformerDualGemmSwiGLU.isValid() &&
          xgemm.isValid() && xgemm16.isValid() && xgemmDirect.isValid() && transformerXgemm.isValid() &&
          transformer.isValid() && transformerCooperativeMatrixNCHW.isValid() &&
-         transformerCooperativeMatrixNHWC.isValid() && rmsNorm.isValid() && transformerPreNorm.isValid() && spatialRMSNorm.isValid();
+         transformerCooperativeMatrixNHWC.isValid() && rmsNorm.isValid() && transformerPreNorm.isValid() &&
+         residualPreNormParams().isValid() && spatialRMSNorm.isValid();
 }
 
 bool VulkanTuningProfile::operator==(const VulkanTuningProfile& other) const {
@@ -1247,10 +1248,9 @@ bool VulkanTuningProfile::operator==(const VulkanTuningProfile& other) const {
          transformerCooperativeMatrixNHWC.COOP_Q_TILES_PER_WORKGROUP == other.transformerCooperativeMatrixNHWC.COOP_Q_TILES_PER_WORKGROUP &&
          transformerCooperativeMatrixNHWC.COOP_PV_N_SIZE == other.transformerCooperativeMatrixNHWC.COOP_PV_N_SIZE &&
          transformerCooperativeMatrixNHWC.COOP_USE_NV2 == other.transformerCooperativeMatrixNHWC.COOP_USE_NV2 &&
-         transformerPreNorm.WG_C_SIZE == other.transformerPreNorm.WG_C_SIZE &&
-         transformerPreNorm.WG_XY_SIZE == other.transformerPreNorm.WG_XY_SIZE &&
-         transformerPreNorm.C_PER_THREAD == other.transformerPreNorm.C_PER_THREAD &&
-         transformerPreNorm.MODE == other.transformerPreNorm.MODE &&
+         transformerPreNorm == other.transformerPreNorm &&
+         residualPreNormChoice == other.residualPreNormChoice &&
+         residualPreNormParams() == other.residualPreNormParams() &&
          rmsNorm.WG_C_SIZE == other.rmsNorm.WG_C_SIZE &&
          rmsNorm.WG_XY_SIZE == other.rmsNorm.WG_XY_SIZE &&
          rmsNorm.C_PER_THREAD == other.rmsNorm.C_PER_THREAD &&
@@ -1459,6 +1459,14 @@ namespace {
     WRITE("transformerPreNorm.WG_XY_SIZE", profile.transformerPreNorm.WG_XY_SIZE);
     WRITE("transformerPreNorm.C_PER_THREAD", profile.transformerPreNorm.C_PER_THREAD);
     WRITE("transformerPreNorm.MODE", profile.transformerPreNorm.MODE);
+    if(profile.residualPreNormChoice != ResidualPreNormChoice::Inherited)
+      WRITE("transformerResidualPreNorm.choice", static_cast<uint32_t>(profile.residualPreNormChoice));
+    if(profile.residualPreNormChoice == ResidualPreNormChoice::Tuned) {
+      WRITE("transformerResidualPreNorm.WG_C_SIZE", profile.transformerResidualPreNorm.WG_C_SIZE);
+      WRITE("transformerResidualPreNorm.WG_XY_SIZE", profile.transformerResidualPreNorm.WG_XY_SIZE);
+      WRITE("transformerResidualPreNorm.C_PER_THREAD", profile.transformerResidualPreNorm.C_PER_THREAD);
+      WRITE("transformerResidualPreNorm.MODE", profile.transformerResidualPreNorm.MODE);
+    }
     WRITE("rmsNorm.WG_C_SIZE", profile.rmsNorm.WG_C_SIZE);
     WRITE("rmsNorm.WG_XY_SIZE", profile.rmsNorm.WG_XY_SIZE);
     WRITE("rmsNorm.C_PER_THREAD", profile.rmsNorm.C_PER_THREAD);
@@ -1614,12 +1622,20 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename, bool* needsRewri
     values.count("transformerCooperativeMatrixNHWC.COOP_USE_NV2") != 0;
   const bool stageParameter = values.count("transformerDualGemmSwiGLU.STAGES") != 0;
   const bool preNormParameters = values.count("transformerPreNorm.MODE") != 0;
+  const bool hasResidualPreNormChoice = values.count("transformerResidualPreNorm.choice") != 0;
+  const uint32_t residualPreNormChoice = hasResidualPreNormChoice
+    ? getParam(values, "transformerResidualPreNorm.choice", filename)
+    : static_cast<uint32_t>(ResidualPreNormChoice::Inherited);
+  if(residualPreNormChoice > static_cast<uint32_t>(ResidualPreNormChoice::Disabled))
+    throw IOError("VulkanTuneParams::load: invalid residual Pre-RMSNorm choice in " + filename);
+  const bool residualPreNormParameters = residualPreNormChoice == static_cast<uint32_t>(ResidualPreNormChoice::Tuned);
   const bool transformerXgemmParameters = values.count("transformerXgemm.WGD") != 0;
   const size_t xgemmStagingParameters = 2 * (values.count("xgemm.SA") + values.count("xgemm16.SA"));
   size_t transformerRoleParameters = 0;
   for(const string name: transformerXgemmTunerNames)
     transformerRoleParameters += (legacy ? values.count(name + ".profile") : 0) + 10 * values.count(name + ".WGD");
   if(values.size() != (nv2Parameters ? 175 : 173) + (stageParameter ? 1 : 0) + (preNormParameters ? 4 : 0) +
+     (hasResidualPreNormChoice ? 1u : 0u) + (residualPreNormParameters ? 4u : 0u) +
      (transformerXgemmParameters ? 10u : 0u) + transformerRoleParameters + xgemmStagingParameters)
     throw IOError("VulkanTuneParams::load: unexpected number of parameters in " + filename);
 
@@ -1808,6 +1824,13 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename, bool* needsRewri
       profile.transformerPreNorm.WG_XY_SIZE = read("transformerPreNorm.WG_XY_SIZE");
       profile.transformerPreNorm.C_PER_THREAD = read("transformerPreNorm.C_PER_THREAD");
       profile.transformerPreNorm.MODE = read("transformerPreNorm.MODE");
+    }
+    profile.residualPreNormChoice = static_cast<ResidualPreNormChoice>(residualPreNormChoice);
+    if(residualPreNormParameters) {
+      profile.transformerResidualPreNorm.WG_C_SIZE = read("transformerResidualPreNorm.WG_C_SIZE");
+      profile.transformerResidualPreNorm.WG_XY_SIZE = read("transformerResidualPreNorm.WG_XY_SIZE");
+      profile.transformerResidualPreNorm.C_PER_THREAD = read("transformerResidualPreNorm.C_PER_THREAD");
+      profile.transformerResidualPreNorm.MODE = read("transformerResidualPreNorm.MODE");
     }
     profile.spatialRMSNorm.TILE_SIZE = read("spatialRMSNorm.TILE_SIZE");
     profile.spatialRMSNorm.APPLY_ELTS_PER_THREAD = read("spatialRMSNorm.APPLY_ELTS_PER_THREAD");
@@ -2984,11 +3007,12 @@ namespace {
       add("WG_XY_SIZE", config.rmsNorm.WG_XY_SIZE);
       add("C_PER_THREAD", config.rmsNorm.C_PER_THREAD);
     }
-    else if(tunerName == "transformerPreNorm") {
-      add("MODE", config.transformerPreNorm.MODE);
-      add("WG_C_SIZE", config.transformerPreNorm.WG_C_SIZE);
-      add("WG_XY_SIZE", config.transformerPreNorm.WG_XY_SIZE);
-      add("C_PER_THREAD", config.transformerPreNorm.C_PER_THREAD);
+    else if(tunerName == "transformerPreNorm" || tunerName == "transformerResidualPreNorm") {
+      const auto& params = tunerName == "transformerPreNorm" ? config.transformerPreNorm : config.residualPreNormParams();
+      add("MODE", params.MODE);
+      add("WG_C_SIZE", params.WG_C_SIZE);
+      add("WG_XY_SIZE", params.WG_XY_SIZE);
+      add("C_PER_THREAD", params.C_PER_THREAD);
     }
     else if(tunerName == "spatialRMSNorm") {
       add("TILE_SIZE", config.spatialRMSNorm.TILE_SIZE);
@@ -3014,7 +3038,7 @@ namespace {
       "transformerScaleDotProductCooperativeMatrixNCHW",
       "transformerScaleDotProductCooperativeMatrixNHWC", "transformerRMSNorm",
       "spatialRMSNorm", "transformerHgemmNHWC", "transformerDualGemmSwiGLU",
-      "transformerPreNorm"
+      "transformerPreNorm", "transformerResidualPreNorm"
     };
     return names;
   }
@@ -6124,23 +6148,26 @@ namespace {
     }
 
 
-    bool measureTransformerResidualRMSNorm(
+    bool measureTransformerPreNorm(
       const VulkanTuneParams& config,
       const TuningContext& context,
-      const Pipeline& fused,
       const Pipeline& norm,
-      const Pipeline& add,
+      const Pipeline* fused,
+      const Pipeline* add,
       int batchSize,
       int hwSize,
       int maskPattern,
       string& error,
-      double* weightedSeconds = nullptr,
+      array<double,2>* timings = nullptr,
       int timedRuns = 5,
       bool reverseOrder = false
     ) {
-      const int warmup = weightedSeconds != nullptr ? 8 : 0;
+      assert((fused == nullptr) == (add == nullptr));
+      const int firstPath = fused != nullptr ? 0 : 1;
+      const int pathCount = 2 - firstPath;
+      const int warmup = timings != nullptr ? 8 : 0;
       const int repeats = warmup + timedRuns;
-      const uint32_t queryCount = 4 * repeats;
+      const uint32_t queryCount = 2 * pathCount * repeats;
       const int channels = VulkanTuner::getTransformerFFNInputChannelsForTuning(context.modelInfo);
       const size_t elements = static_cast<size_t>(batchSize) * hwSize * channels;
       if(!isUsable() || channels <= 0 || elements > UINT32_MAX) {
@@ -6158,13 +6185,14 @@ namespace {
          !ensureDescriptorPool(12, 3, result, error) || !ensureQueryPool(queryCount, result, error) ||
          !ensureCommandResources(result, error))
         return false;
-      vector<half_t> trunk(elements), delta(elements), mask(static_cast<size_t>(batchSize) * hwSize);
+      vector<half_t> trunk(elements), delta(elements), updatedTrunk(elements), mask(static_cast<size_t>(batchSize) * hwSize);
       vector<float> gamma(channels), beta(channels, 0.0f), cpuTrunk(elements), cpuOutput(elements);
       Rand rand("TransformerResidualRMSNorm");
       for(size_t i = 0; i < elements; i++) {
         trunk[i] = half_t(2.0 * rand.nextDouble() - 1.0);
         delta[i] = half_t(0.2 * rand.nextDouble() - 0.1);
-        cpuTrunk[i] = static_cast<float>(half_t(float(trunk[i]) + float(delta[i])));
+        updatedTrunk[i] = half_t(float(trunk[i]) + float(delta[i]));
+        cpuTrunk[i] = static_cast<float>(updatedTrunk[i]);
       }
       for(int c = 0; c < channels; c++) gamma[c] = 0.5f + static_cast<float>(rand.nextDouble());
         for(int b = 0; b < batchSize; b++)
@@ -6190,7 +6218,8 @@ namespace {
         vk_helper::copyHostToDeviceBuffer(device, source, buffers[index], size, false, &result, commandPool);
         return result == VK_SUCCESS;
       };
-      if(!upload(0, trunk.data(), bytes) || !upload(1, delta.data(), bytes) ||
+      if((fused != nullptr ? (!upload(0, trunk.data(), bytes) || !upload(1, delta.data(), bytes)) :
+                           !upload(4, updatedTrunk.data(), bytes)) ||
          !upload(
            6,
            gamma.data(),
@@ -6201,8 +6230,8 @@ namespace {
         return false;
       }
       VkDescriptorSet sets[3] = {};
-      const Pipeline* pipelines[] = {&fused, &norm, &add};
-      for(int i = 0; i < 3; i++) {
+      const Pipeline* pipelines[] = {fused, &norm, add};
+      for(int i = firstPath; i < (fused != nullptr ? 3 : 2); i++) {
         VkDescriptorSetAllocateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         info.descriptorPool = resources.descriptorPool;
@@ -6219,42 +6248,45 @@ namespace {
       if(result != VK_SUCCESS) { error = "could not begin residual RMSNorm commands";
       return false; }
       vkCmdResetQueryPool(cb, resources.queryPool, 0, queryCount);
-      double seconds[2] = {};
+      array<double,2> seconds{};
       for(int repeat = 0; repeat < repeats; repeat++)
-        for(int order = 0; order < 2; order++) {
-          const int path = reverseOrder ? 1 - order : order;
-          // Restore BOTH mutable inputs before every sample, outside timestamps.
+        for(int order = firstPath; order < 2; order++) {
+          const int path = reverseOrder && fused != nullptr ? 1 - order : order;
           const int input = path == 0 ? 2 : 4;
           const int output = path == 0 ? 3 : 5;
-          vk_helper::barrierCommandBuffer(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-          VkBufferCopy copy = {0, 0, bytes};
-          vkCmdCopyBuffer(cb, buffers[0]->buffer, buffers[input]->buffer, 1, &copy);
-          vkCmdCopyBuffer(cb, buffers[1]->buffer, buffers[output]->buffer, 1, &copy);
-          vk_helper::barrierCommandBuffer(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-          const uint32_t query = 4 * repeat + 2 * path;
-          if(weightedSeconds == nullptr || path == 0)
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.queryPool, query);
-          if(path == 1) {
+          if(fused != nullptr) {
+            // Restore both mutable inputs outside the measured interval.
+            vk_helper::barrierCommandBuffer(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkBufferCopy copy = {0, 0, bytes};
+            vkCmdCopyBuffer(cb, buffers[0]->buffer, buffers[input]->buffer, 1, &copy);
+            vkCmdCopyBuffer(cb, buffers[1]->buffer, buffers[output]->buffer, 1, &copy);
+            vk_helper::barrierCommandBuffer(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+          }
+          const uint32_t query = 2 * (repeat * pathCount + path - firstPath);
+          vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.queryPool, query);
+          if(path == 1 && add != nullptr) {
             const auto writes = vector<WriteDescriptorSet>{
               vk_helper::writeDescriptorSetBuffer(sets[2], 0, buffers[input]),
               vk_helper::writeDescriptorSetBuffer(sets[2], 1, buffers[output])
             };
             result = vk_helper::updateDescriptorSets(device, writes);
+            if(result != VK_SUCCESS) {
+              error = "could not update residual add descriptors";
+              return false;
+            }
             const vk_shader::push::AddPointWiseParams params = {static_cast<uint32_t>(elements)};
-            vkcompute::dispatchPipeline(nullptr, device, &add, cb, sets[2], &params, sizeof(params),
-              static_cast<uint32_t>((elements + add.localSizeX * config.pointwise.ELTS_PER_THREAD - 1) /
-                                    (add.localSizeX * config.pointwise.ELTS_PER_THREAD)), 1, 1, "ADD_POINTWISE_FP32");
+            vkcompute::dispatchPipeline(nullptr, device, add, cb, sets[2], &params, sizeof(params),
+              static_cast<uint32_t>((elements + add->localSizeX * config.pointwise.ELTS_PER_THREAD - 1) /
+                                    (add->localSizeX * config.pointwise.ELTS_PER_THREAD)), 1, 1, "ADD_POINTWISE_FP32");
             vk_helper::barrierCommandBufferForBuffer(cb, buffers[input]);
           }
-          if(weightedSeconds != nullptr && path == 1)
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.queryPool, query);
           vkcompute::transformerRMSNorm(nullptr, device, pipelines[path], cb, sets[path],
             buffers[input], buffers[output], buffers[6], buffers[7], buffers[8],
             batchSize, channels, hwSize, hwSize, context.nnXLen * context.nnYLen, channels,
-            1e-6f, config.rmsNorm, &result, path == 0);
+            1e-6f, path == 0 ? config.residualPreNormParams() : config.transformerPreNorm, &result, path == 0);
           if(result != VK_SUCCESS) { error = "could not dispatch residual RMSNorm";
           return false; }
           vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.queryPool, query + 1);
@@ -6273,35 +6305,43 @@ namespace {
       if(result != VK_SUCCESS) { error = "could not execute/read residual RMSNorm measurement";
       return false; }
       for(int repeat = warmup; repeat < repeats; repeat++)
-        for(int path = 0; path < 2; path++) {
-          const int query = 4 * repeat + 2 * path;
+        for(int path = firstPath; path < 2; path++) {
+          const int query = 2 * (repeat * pathCount + path - firstPath);
           if(timestamps[query + 1] <= timestamps[query]) { error = "invalid residual RMSNorm timestamps";
           return false; }
           seconds[path] += (timestamps[query + 1] - timestamps[query]) * timestampPeriod * 1e-9;
         }
       vector<half_t> values(elements);
       vector<vector<float>> outputs(4, vector<float>(elements));
-      for(int i = 0; i < 4; i++) {
+      for(int i = fused != nullptr ? 0 : 3; i < 4; i++) {
         vk_helper::copyDeviceBufferToHost(device, buffers[i + 2], bytes, values.data(), true, &result, commandPool);
         if(result != VK_SUCCESS) { error = "could not read residual RMSNorm outputs";
         return false; }
         for(size_t j = 0; j < elements; j++) outputs[i][j] = float(values[j]);
       }
-      const double cpuError = VulkanTuner::computeErrorProp(cpuOutput, outputs[1]);
-      if(outputs[0] != cpuTrunk || outputs[2] != cpuTrunk || outputs[1] != outputs[3] ||
-         !isfinite(cpuError) || cpuError > 0.002) {
-        error = "residual RMSNorm trunk, baseline output, or CPU reference mismatch";
+      const double cpuError = VulkanTuner::computeErrorProp(cpuOutput, outputs[3]);
+      if(!isfinite(cpuError) || cpuError > 0.002 ||
+         (fused != nullptr && (outputs[0] != cpuTrunk || outputs[2] != cpuTrunk))) {
+        error = "Pre-RMSNorm trunk or CPU reference mismatch";
         return false;
       }
-      if(weightedSeconds != nullptr)
-        *weightedSeconds = (context.modelInfo.transformerFusedNormCount * seconds[0] +
-          context.modelInfo.transformerPlainNormCount * seconds[1]) / timedRuns;
-      if(weightedSeconds == nullptr && context.logger != nullptr)
+      if(fused != nullptr && outputs[1] != outputs[3]) {
+        const double fusedError = VulkanTuner::computeErrorProp(cpuOutput, outputs[1]);
+        const double pathError = VulkanTuner::computeErrorProp(outputs[3], outputs[1]);
+        if(config.residualPreNormParams() == config.transformerPreNorm ||
+           !isfinite(fusedError) || fusedError > 0.002 || !isfinite(pathError) || pathError > 0.002) {
+          error = "Fused Pre-RMSNorm output differs from add + Pre-RMSNorm";
+          return false;
+        }
+      }
+      if(timings != nullptr)
+        *timings = {seconds[0] / timedRuns, seconds[1] / timedRuns};
+      if(timings == nullptr && fused != nullptr && context.logger != nullptr)
         context.logger->write(
         "Residual RMSNorm B=" + to_string(batchSize) + " S=" + to_string(hwSize) + " C=" + to_string(channels) +
         " mask=" + to_string(maskPattern) + " fused_us=" + to_string(seconds[0] * 1e6 / timedRuns) +
         " add+norm_us=" + to_string(seconds[1] * 1e6 / timedRuns) + " CPUError=" + to_string(cpuError) +
-        " trunk/output match=true; inputs restored outside timing"
+        " trunk/output validated; inputs restored outside timing"
       );
       return true;
     }
@@ -8265,24 +8305,24 @@ namespace {
     static bool value(const VulkanTuneParams&) { return false; }
   };
 
-  void tuneTransformerPreNorm(const TuningContext& context, VulkanTuneParams& config) {
-    if(!usesGenericNHWC(config) || !config.vulkan.shouldUseFP16Storage ||
-       !config.vulkan.shouldUseFP16Compute || context.modelInfo.transformerProjections.empty())
+  void tuneTransformerPreNorm(const TuningContext& context, VulkanTuneParams& config, bool tuneResidual) {
+    const string name = tuneResidual ? "transformerResidualPreNorm" : "transformerPreNorm";
+    if(context.device == nullptr || context.timer == nullptr || !usesGenericNHWC(config) ||
+       context.modelInfo.transformerProjections.empty() || (context.onlyMissing && tuningComplete(name, context)))
       return;
-    const int normCallsPerForward = context.modelInfo.transformerPlainNormCount + context.modelInfo.transformerFusedNormCount;
-    if(!context.modelInfo.transformerUniformNormChannels || normCallsPerForward == 0)
+    const int fusedCount = context.modelInfo.transformerFusedNormCount;
+    if(!context.modelInfo.transformerUniformNormChannels ||
+       fusedCount + context.modelInfo.transformerPlainNormCount == 0 || (tuneResidual && fusedCount == 0))
       return;
-    if(context.logger != nullptr)
-      context.logger->write("Transformer pre-norm model counts: plain=" +
-      to_string(context.modelInfo.transformerPlainNormCount) + " fused=" + to_string(context.modelInfo.transformerFusedNormCount));
+
     const int channels = VulkanTuner::getTransformerFFNInputChannelsForTuning(context.modelInfo);
     const auto& limits = context.tuningDeviceInfo.properties.limits;
     const int channelAlignment = std::lcm(
       4,
       std::lcm(config.hgemmCooperativeMatrixNHWC.NWG, config.hgemmCooperativeMatrixNHWC.KWG)
     );
-    if(channels % channelAlignment != 0)
-      return; // Existing fused residual contract requires unpadded channels.
+    if(channels <= 0 || channels % channelAlignment != 0)
+      return; // The comparison uses the residual path's unpadded channel layout.
     int spatialAlignment = config.hgemmCooperativeMatrixNHWC.MWG;
     if(config.vulkan.shouldUseHgemmCooperativeMatrixNCHW)
       spatialAlignment = std::lcm(
@@ -8296,169 +8336,173 @@ namespace {
       );
     const int spatial = vk_helper::roundUpToMultipleInt(context.nnXLen * context.nnYLen, spatialAlignment);
     using Params = TransformerRMSNormTuneParms;
-    const auto describe = [](const Params& p) {
-      return "MODE=" + to_string(p.MODE) + " WG_C=" + to_string(p.WG_C_SIZE) +
-        " WG_XY=" + to_string(p.WG_XY_SIZE) + " CPT=" + to_string(p.C_PER_THREAD);
+    const Params incumbent = config.transformerPreNorm;
+    const auto withParams = [&](const Params& p) {
+      VulkanTuneParams measured = config;
+      if(tuneResidual) {
+        measured.residualPreNormChoice = ResidualPreNormChoice::Tuned;
+        measured.transformerResidualPreNorm = p;
+      }
+      else
+        measured.transformerPreNorm = p;
+      return measured;
     };
-    if(context.onlyMissing && tuningComplete("transformerPreNorm", context))
-      return;
-    logTuningStart(context, "transformerPreNorm");
-    vector<Params> candidates{config.transformerPreNorm};
+
+    logTuningStart(context, name);
+    ComputePipelines pipelines(context.device->device, context.tuningDeviceInfo, nullptr, false);
+    auto& norm = pipelines.transformerRmsNormNHWC;
+    auto& fused = pipelines.transformerResidualRmsNormNHWC;
+    auto& add = pipelines.addPointWise;
+    if(tuneResidual) {
+      VkResult result = pipelines.createTransformerRMSNorm(norm, incumbent, config.vulkan, true);
+      if(result == VK_SUCCESS)
+        result = pipelines.createAddPointWise(add, config.pointwise, config.vulkan);
+      context.device->recordDeviceLoss(result, "residual Pre-RMSNorm baseline pipeline creation");
+      requireTuningDevice(context, name);
+      if(result != VK_SUCCESS)
+        throw StringError("Could not create add + Pre-RMSNorm tuning baseline");
+    }
+    const auto measure = [&](const Params& p, int runs, bool reverse, array<double,2>& seconds, bool masks) {
+      Pipeline& target = tuneResidual ? fused : norm;
+      pipelines.destroyPipeline(target);
+      const VkResult result = pipelines.createTransformerRMSNorm(target, p, config.vulkan, true, tuneResidual);
+      context.device->recordDeviceLoss(result, "pre-norm pipeline creation");
+      requireTuningDevice(context, name);
+      if(result != VK_SUCCESS)
+        return false;
+      const VulkanTuneParams measured = withParams(p);
+      string error;
+      const auto run = [&](int batch, int hw, int mask, array<double,2>* times, int repetitions) {
+        const bool valid = context.timer->measureTransformerPreNorm(
+          measured, context, norm, tuneResidual ? &fused : nullptr, tuneResidual ? &add : nullptr,
+          batch, hw, mask, error, times, repetitions, reverse
+        );
+        requireTuningDevice(context, name, error);
+        return valid;
+      };
+      if(masks) {
+        for(int batch: {1, context.batchSize})
+          for(int hw: {spatial, std::max(1, spatial - 1)})
+            for(int mask = 0; mask < 4; mask++)
+              if(!run(batch, hw, mask, nullptr, 5))
+                return false;
+      }
+      return run(context.batchSize, spatial, 0, &seconds, runs);
+    };
+
+    struct Samples {
+      vector<double> kernel;
+      vector<double> separate;
+    };
+    const auto recheck = [&](const vector<Params>& finalists) {
+      vector<Samples> samples(finalists.size());
+      for(int round = 0; round < 6; round++)
+        for(size_t order = 0; order < finalists.size(); order++) {
+          const bool reverse = round % 2 != 0;
+          const size_t i = reverse ? finalists.size() - 1 - order : order;
+          array<double,2> seconds{};
+          if(measure(finalists[i], 96, reverse, seconds, round == 0)) {
+            samples[i].kernel.push_back(seconds[tuneResidual ? 0 : 1]);
+            if(tuneResidual)
+              samples[i].separate.push_back(seconds[1]);
+          }
+        }
+      return samples;
+    };
+    if(tuneResidual) {
+      const auto initial = recheck({incumbent});
+      if(VulkanTuner::isTransformerGemmUpgrade(initial[0].separate, initial[0].kernel)) {
+        config.residualPreNormChoice = ResidualPreNormChoice::Inherited;
+        recordTuning(name, context);
+        if(context.logger != nullptr)
+          context.logger->write("Transformer residual Pre-RMSNorm selected inherited settings");
+        return;
+      }
+    }
+
+    vector<Params> candidates{incumbent};
     for(int mode: {0,1,2})
       for(int c: {8,16,32,64,128,256})
         for(int xy: {1,2,4,8,16,32})
           for(int items: {1,2,4,8,16,32}) {
-            Params p{c,xy,items,mode};
+            const Params p{c,xy,items,mode};
             const uint64_t invocations = static_cast<uint64_t>(c) * xy;
-            if(!p.isValid() || invocations > limits.maxComputeWorkGroupInvocations ||
+            if(p == incumbent || !p.isValid() || invocations > limits.maxComputeWorkGroupInvocations ||
                invocations > limits.maxComputeWorkGroupSize[0] || invocations * sizeof(float) > limits.maxComputeSharedMemorySize ||
                c * items >= 2 * channels || (mode != 0 && c * items < channels) ||
                (mode == 2 && !canUseTransformerRMSNormSubgroup(context.tuningDeviceInfo, p)))
               continue;
-            if(none_of(candidates.begin(), candidates.end(), [&](const auto& other) { return describe(p) == describe(other); }))
-              candidates.push_back(p);
+            // Check reduction modes with at most one geometry change from the plain profile.
+            if(tuneResidual && (c != incumbent.WG_C_SIZE) + (xy != incumbent.WG_XY_SIZE) +
+               (items != incumbent.C_PER_THREAD) > 1)
+              continue;
+            candidates.push_back(p);
           }
-
-    ComputePipelines pipelines(
-      context.device->device,
-      context.tuningDeviceInfo,
-      nullptr,
-      false
-    );
-    const auto measure = [&](
-      const Params& p,
-      int runs,
-      bool reverse,
-      double& seconds,
-      bool masks
-    ) {
-      pipelines.destroyPipeline(pipelines.transformerResidualRmsNormNHWC);
-      pipelines.destroyPipeline(pipelines.transformerRmsNormNHWC);
-      pipelines.destroyPipeline(pipelines.addPointWise);
-      VkResult result = pipelines.createTransformerRMSNorm(pipelines.transformerResidualRmsNormNHWC, p, config.vulkan, true, true);
-      if(result == VK_SUCCESS)
-        result = pipelines.createTransformerRMSNorm(pipelines.transformerRmsNormNHWC, p, config.vulkan, true);
-      if(result == VK_SUCCESS)
-        result = pipelines.createAddPointWise(pipelines.addPointWise, config.pointwise, config.vulkan);
-      context.device->recordDeviceLoss(result, "pre-norm pipeline creation");
-      requireTuningDevice(context, "transformerPreNorm", describe(p));
-      if(result != VK_SUCCESS)
-        return false;
-      VulkanTuneParams measured = config;
-      measured.rmsNorm = p; // Only this timer's dispatch geometry; production generic profile is unchanged.
-      string error;
-      bool valid = context.timer->measureTransformerResidualRMSNorm(
-        measured,
-        context,
-        pipelines.transformerResidualRmsNormNHWC,
-        pipelines.transformerRmsNormNHWC,
-        pipelines.addPointWise,
-        context.batchSize,
-        spatial,
-        0,
-        error,
-        &seconds,
-        runs,
-        reverse
-      );
-      requireTuningDevice(context, "transformerPreNorm", error);
-      if(valid && masks)
-        for(int batch: {1, context.batchSize})
-          for(int s: {spatial, std::max(1, spatial - 1)})
-            for(int mask = 0; mask < 4; mask++) {
-              if(!context.timer->measureTransformerResidualRMSNorm(
-                   measured,
-                   context,
-                   pipelines.transformerResidualRmsNormNHWC,
-                   pipelines.transformerRmsNormNHWC,
-                   pipelines.addPointWise,
-                   batch,
-                   s,
-                   mask,
-                   error
-                 ))
-                valid = false;
-              requireTuningDevice(context, "transformerPreNorm", error);
-            }
-      if(!valid && context.logger != nullptr)
-        context.logger->write("Transformer pre-norm rejected " + describe(p) + " " + error);
-      return valid && isfinite(seconds) && seconds > 0.0;
-    };
 
     vector<pair<double,Params>> passing;
     double bestScreenSeconds = numeric_limits<double>::infinity();
     for(size_t i = 0; i < candidates.size(); i++) {
-      bool loggedResult = false;
-      double seconds = 0.0;
+      bool logged = false;
+      array<double,2> seconds{};
       if(measure(candidates[i], 12, false, seconds, false)) {
-        passing.emplace_back(seconds, candidates[i]);
-        if(seconds < bestScreenSeconds) {
-          bestScreenSeconds = seconds;
-          VulkanTuneParams loggingConfig = config;
-          loggingConfig.transformerPreNorm = candidates[i];
-          loggedResult = logTuningResult(
-            context, i + 1, candidates.size(), loggingConfig, "transformerPreNorm", normCallsPerForward / seconds
-          );
+        const double elapsed = seconds[tuneResidual ? 0 : 1];
+        passing.emplace_back(elapsed, candidates[i]);
+        if(elapsed < bestScreenSeconds) {
+          bestScreenSeconds = elapsed;
+          logged = logTuningResult(context, i + 1, candidates.size(), withParams(candidates[i]), name, 1.0 / elapsed);
         }
       }
-      logTuningProgressIfNeeded(context, i + 1, candidates.size(), loggedResult);
+      logTuningProgressIfNeeded(context, i + 1, candidates.size(), logged);
     }
-
     sort(passing.begin(), passing.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    vector<Params> finalists{config.transformerPreNorm};
-    // Recheck each execution path: short screening must not eliminate a new
-    // reduction mode merely because clocks or compilation warmed up in order.
+    vector<Params> finalists{incumbent};
     for(int mode: {0,1,2})
       for(const auto& value: passing)
-        if(value.second.MODE == mode && describe(value.second) != describe(finalists[0])) {
+        if(value.second.MODE == mode && !(value.second == incumbent)) {
           finalists.push_back(value.second);
           break;
         }
 
-    map<string,vector<double>> elapsed;
-    for(int round = 0; round < 6; round++) {
-      auto order = finalists;
-      if(round % 2 != 0)
-        reverse(order.begin(), order.end());
-      for(const auto& p: order) {
-        double seconds = 0.0;
-        if(measure(p, 96, round % 2 != 0, seconds, round == 0))
-          elapsed[describe(p)].push_back(seconds);
-      }
-    }
-
-    const auto median = [](vector<double> v) {
-      sort(v.begin(), v.end());
-      return (v[2] + v[3]) * 0.5;
-    };
-    const auto& reference = elapsed[describe(finalists[0])];
-    if(reference.size() != 6)
+    const auto samples = recheck(finalists);
+    const auto& reference = samples[0].kernel;
+    if(!tuneResidual && reference.size() != 6)
       throw StringError("Transformer pre-norm incumbent validation failed; tuning not saved");
-    Params selected = finalists[0];
-    double best = median(reference);
-    for(const auto& p: finalists) {
-      const auto& values = elapsed[describe(p)];
-      if(VulkanTuner::isTransformerGemmUpgrade(reference, values) && median(values) < best) {
-        selected = p;
-        best = median(values);
-        VulkanTuneParams loggingConfig = config;
-        loggingConfig.transformerPreNorm = p;
-        logTuningResult(
-          context,
-          static_cast<size_t>(&p - finalists.data()) + 1,
-          finalists.size(),
-          loggingConfig,
-          "transformerPreNorm",
-          normCallsPerForward / best
-        );
+    const auto median = [](vector<double> values) {
+      sort(values.begin(), values.end());
+      return (values[2] + values[3]) * 0.5;
+    };
+    size_t selected = 0;
+    double best = reference.size() == 6 ? median(reference) : numeric_limits<double>::infinity();
+    for(size_t i = 1; i < finalists.size(); i++) {
+      const auto& candidate = samples[i];
+      if(candidate.kernel.size() != 6 || (tuneResidual &&
+         !VulkanTuner::isTransformerGemmUpgrade(candidate.separate, candidate.kernel)))
+        continue;
+      if((reference.size() != 6 || VulkanTuner::isTransformerGemmUpgrade(reference, candidate.kernel)) &&
+         median(candidate.kernel) < best) {
+        selected = i;
+        best = median(candidate.kernel);
+        logTuningResult(context, i + 1, finalists.size(), withParams(finalists[i]), name, 1.0 / best);
       }
     }
-
-    config.transformerPreNorm = selected;
-    recordTuning("transformerPreNorm", context);
-    if(context.logger != nullptr)
-      context.logger->write("Transformer pre-norm selected " + describe(selected) +
-      " us(norms/forward)=" + Global::doubleToString(best * 1e6) + " baseline_us=" + Global::doubleToString(median(reference) * 1e6));
+    if(tuneResidual) {
+      if(selected != 0) {
+        config.transformerResidualPreNorm = finalists[selected];
+        config.residualPreNormChoice = ResidualPreNormChoice::Tuned;
+      }
+      else if(VulkanTuner::isTransformerGemmUpgrade(samples[0].separate, reference))
+        config.residualPreNormChoice = ResidualPreNormChoice::Inherited;
+      else
+        config.residualPreNormChoice = ResidualPreNormChoice::Disabled;
+      if(context.logger != nullptr)
+        context.logger->write("Transformer residual Pre-RMSNorm selected " + string(
+          config.residualPreNormChoice == ResidualPreNormChoice::Tuned ? "separately tuned settings" :
+          config.residualPreNormChoice == ResidualPreNormChoice::Inherited ? "inherited settings" : "add + Pre-RMSNorm"
+        ));
+    }
+    else
+      config.transformerPreNorm = finalists[selected];
+    recordTuning(name, context);
   }
 
   void tuneTransformerHgemmNHWC(const TuningContext& context, VulkanTuneParams& config) {
@@ -10526,7 +10570,12 @@ namespace {
     complete(AddChannelBiasesTuner());
     if(plan.spatialRMSNorm)
       complete(SpatialRMSNormTuner());
-    completeCustom("transformerPreNorm", tuneTransformerPreNorm);
+    completeCustom("transformerPreNorm", [](const TuningContext& c, VulkanTuneParams& p) {
+      tuneTransformerPreNorm(c, p, false);
+    });
+    completeCustom("transformerResidualPreNorm", [](const TuningContext& c, VulkanTuneParams& p) {
+      tuneTransformerPreNorm(c, p, true);
+    });
     config.vulkan = requestedMode;
     return changed;
   }
@@ -10646,7 +10695,8 @@ void VulkanTuner::tune(
     return;
   }
   if(transformerPreNormOnly) {
-    tuneTransformerPreNorm(context, tunedConfig);
+    tuneTransformerPreNorm(context, tunedConfig, false);
+    tuneTransformerPreNorm(context, tunedConfig, true);
     dummyThread.stopAndJoin();
     return;
   }
@@ -10660,8 +10710,6 @@ void VulkanTuner::tune(
     const int channelAlignment = std::lcm(4, std::lcm(layout.NWG, layout.KWG));
     if(VulkanTuner::getTransformerFFNInputChannelsForTuning(modelInfo) % channelAlignment != 0)
       throw StringError("Residual RMSNorm requires Transformer channels without NHWC channel padding");
-    VulkanTuneParams validation = tunedConfig;
-    validation.rmsNorm = tunedConfig.transformerPreNorm;
     ComputePipelines pipelines(
       device->device,
       context.tuningDeviceInfo,
@@ -10669,7 +10717,7 @@ void VulkanTuner::tune(
     );
     VkResult result = pipelines.createTransformerRMSNorm(
       pipelines.transformerResidualRmsNormNHWC,
-      tunedConfig.transformerPreNorm,
+      tunedConfig.residualPreNormParams(),
       tunedConfig.vulkan,
       true,
       true
@@ -10699,8 +10747,8 @@ void VulkanTuner::tune(
     for(int batch: {1, batchSize})
       for(int spatial: {physicalS, std::max(1, physicalS - 1)})
         for(int mask = 0; mask < 4; mask++)
-          if(!timer.measureTransformerResidualRMSNorm(validation, context,
-            pipelines.transformerResidualRmsNormNHWC, pipelines.transformerRmsNormNHWC, pipelines.addPointWise,
+          if(!timer.measureTransformerPreNorm(tunedConfig, context,
+            pipelines.transformerRmsNormNHWC, &pipelines.transformerResidualRmsNormNHWC, &pipelines.addPointWise,
             batch, spatial, mask, error))
             throw StringError("Residual RMSNorm validation failed: " + error);
     dummyThread.stopAndJoin();
@@ -10776,7 +10824,8 @@ void VulkanTuner::tune(
   tuneTransformerHgemmNHWC(context, tunedConfig);
   tuneTransformerDualGemmSwiGLU(context, tunedConfig);
   tunedConfig.transformerPreNorm = tunedConfig.rmsNorm;
-  tuneTransformerPreNorm(context, tunedConfig);
+  tuneTransformerPreNorm(context, tunedConfig, false);
+  tuneTransformerPreNorm(context, tunedConfig, true);
   tunedConfig.vulkan.shouldUseNHWC =
     modelInfo.transformerHeadDim > 0 &&
     modelInfo.transformerVHeadDim > 0 &&
@@ -11006,6 +11055,22 @@ void VulkanTuner::testTuningCache() {
   writeCache(legacy);
   loaded = VulkanTuneParams::load(filename);
   testAssert(loaded == config && loaded.tuningRecords.empty());
+  testAssert(loaded.residualPreNormChoice == ResidualPreNormChoice::Inherited);
+  testAssert(loaded.residualPreNormParams() == loaded.transformerPreNorm);
+  {
+    VulkanTuneParams residual = config;
+    residual.transformerPreNorm.WG_XY_SIZE = 2;
+    residual.transformerResidualPreNorm.WG_XY_SIZE = 4;
+    residual.tuningRecords.at("transformerResidualPreNorm").completed = TuningState::Complete;
+    for(auto choice: {ResidualPreNormChoice::Inherited, ResidualPreNormChoice::Tuned, ResidualPreNormChoice::Disabled}) {
+      residual.residualPreNormChoice = choice;
+      VulkanTuneParams::save(filename, residual);
+      const auto restored = VulkanTuneParams::load(filename);
+      testAssert(restored == residual);
+      testAssert(restored.residualPreNormParams().WG_XY_SIZE == (choice == ResidualPreNormChoice::Tuned ? 4 : 2));
+      testAssert(restored.tuningRecords.at("transformerResidualPreNorm").completed == TuningState::Complete);
+    }
+  }
   {
     using Role = TransformerXgemmRole;
     const string pending = "tuning.transformerXgemmQKV.completed=0\n";

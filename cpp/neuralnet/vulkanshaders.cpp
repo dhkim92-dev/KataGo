@@ -904,8 +904,9 @@ namespace vk_shader {
     if(buildNHWCPipelines) {
       if((result = createTransformerRMSNorm(transformerRmsNormNHWC, tuneParams.rmsNorm, tuneParams.vulkan, true)) != VK_SUCCESS) return result;
       if((result = createTransformerRMSNorm(transformerPreNormNHWC, tuneParams.transformerPreNorm, tuneParams.vulkan, true)) != VK_SUCCESS) return result;
-      if(tuneParams.vulkan.shouldUseFP16Storage && tuneParams.vulkan.shouldUseFP16Compute &&
-         (result = createTransformerRMSNorm(transformerResidualRmsNormNHWC, tuneParams.transformerPreNorm, tuneParams.vulkan, true, true)) != VK_SUCCESS) return result;
+      if(tuneParams.residualPreNormChoice != ResidualPreNormChoice::Disabled &&
+         tuneParams.vulkan.shouldUseFP16Storage && tuneParams.vulkan.shouldUseFP16Compute &&
+         (result = createTransformerRMSNorm(transformerResidualRmsNormNHWC, tuneParams.residualPreNormParams(), tuneParams.vulkan, true, true)) != VK_SUCCESS) return result;
     }
     if((result = createTransformerApplyRoPE(transformerApplyRoPE, tuneParams.vulkan, false)) != VK_SUCCESS) return result;
     if(buildNHWCPipelines) {
