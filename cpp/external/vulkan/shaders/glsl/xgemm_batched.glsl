@@ -13,8 +13,12 @@
 #endif
 #define STRM 0 
 #define STRN 0
+#ifndef SA
 #define SA 1
+#endif
+#ifndef SB
 #define SB 1
+#endif
 #define GEMMK 0
 // layout(constant_id = 0) const uint LOCAL_SIZE_X = 8;
 // layout(constant_id = 1) const uint LOCAL_SIZE_Y = 8;
@@ -80,8 +84,12 @@ layout(set = 0, binding = 2) writeonly buffer MatC {
   realstoreM cgm[];
 };
 
+#if SA == 1
 shared realstoreM alm[(_MWG * _KWG) / VWM];
+#endif
+#if SB == 1
 shared realstoreN blm[(_NWG * _KWG) / VWN];
+#endif
 
 #define STRM 0
 #define STRN 0

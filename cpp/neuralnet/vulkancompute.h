@@ -392,7 +392,7 @@ namespace vkcompute {
   void transformerXgemmStridedBatchedNN(
     ComputeHandleInternal* handle,
     const VulkanDevice* device,
-    const vk_shader::tune::VulkanTuneParams& tuneParams,
+    const vk_shader::tune::XgemmDirectTuneParams& tuneParams,
     const Pipeline* pipeline,
     const VkCommandBuffer cb,
     const VkDescriptorSet descriptorSet,

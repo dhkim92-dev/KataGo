@@ -1298,7 +1298,7 @@ void xgemmStridedBatchedNN(
 void transformerXgemmStridedBatchedNN(
   ComputeHandleInternal* handle,
   const VulkanDevice* device,
-  const vk_shader::tune::VulkanTuneParams& tuneParams,
+  const vk_shader::tune::XgemmDirectTuneParams& tuneParams,
   const Pipeline* pipeline,
   const VkCommandBuffer cb,
   const VkDescriptorSet descriptorSet,
@@ -1333,11 +1333,11 @@ void transformerXgemmStridedBatchedNN(
   params.cStride = cStride;
   params.cTranspose = 0;
 
-  size_t mCeiled = vk_helper::roundUpToMultiple(kSizeM, tuneParams.transformerXgemm.WGD);
-  size_t nCeiled = vk_helper::roundUpToMultiple(kSizeN, tuneParams.transformerXgemm.WGD);
+  size_t mCeiled = vk_helper::roundUpToMultiple(kSizeM, tuneParams.WGD);
+  size_t nCeiled = vk_helper::roundUpToMultiple(kSizeN, tuneParams.WGD);
   uint32_t global[3] = {
-    static_cast<uint32_t>(mCeiled * pipeline->localSizeX / tuneParams.transformerXgemm.WGD),
-    static_cast<uint32_t>(nCeiled * pipeline->localSizeY / tuneParams.transformerXgemm.WGD),
+    static_cast<uint32_t>(mCeiled * pipeline->localSizeX / tuneParams.WGD),
+    static_cast<uint32_t>(nCeiled * pipeline->localSizeY / tuneParams.WGD),
     static_cast<uint32_t>(numBatchElts)
   };
   uint32_t wgCountX = global[0] / pipeline->localSizeX;

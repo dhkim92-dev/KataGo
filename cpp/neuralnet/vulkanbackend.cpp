@@ -2213,6 +2213,8 @@ struct TransformerMatMulLayer {
   const int paddedNNXYLen;
   bool usingNHWC;
   bool usingHgemmCooperativeMatrixNHWC;
+  const XgemmDirectTuneParams* nchwParams;
+  const Pipeline* nchwPipeline;
   const HGemmCooperativeMatrixNHWCTuneParams* nhwcParams;
   const Pipeline* nhwcPipeline;
   VkDescriptorSet descriptorSet;
@@ -2224,6 +2226,7 @@ struct TransformerMatMulLayer {
   TransformerMatMulLayer(
     ComputeHandleInternal *handle,
     const MatMulLayerDesc* desc,
+    TransformerXgemmRole role,
     int outputRowStride = 0
   ):
     handle(handle),
@@ -2234,6 +2237,8 @@ struct TransformerMatMulLayer {
     paddedNNXYLen(handle->paddedNNXYLen),
     usingNHWC(false),
     usingHgemmCooperativeMatrixNHWC(false),
+    nchwParams(&handle->tuneParams.transformerXgemm),
+    nchwPipeline(&handle->pipelines->transformerXgemm),
     nhwcParams(nullptr),
     nhwcPipeline(nullptr),
     descriptorSet(VK_NULL_HANDLE),
@@ -2243,6 +2248,10 @@ struct TransformerMatMulLayer {
     filter(nullptr)
   {
     usingNHWC = handle->tuneParams.vulkan.shouldUseNHWC;
+    if(!usingNHWC && handle->tuneParams.getTransformerXgemmState(role) == TuningState::Complete) {
+      nchwParams = &handle->tuneParams.transformerXgemmRoleParams.at(role);
+      nchwPipeline = &handle->pipelines->transformerXgemmRolePipelines.at(role);
+    }
     testAssert(desc->weights.size() == static_cast<size_t>(inChannels * outChannels));
     std::vector<float> weights = desc->weights;
     const auto& transformerParams = handle->tuneParams.transformerHgemmNHWC;
@@ -2270,7 +2279,7 @@ struct TransformerMatMulLayer {
     CHECK_VK_MSG("[TransformerMatMulLayer::TransformerMatmulLayer()] create filter vulkan buffer", res);
 
     descriptorSet = vk_helper::allocateDescriptorSet(
-      handle->vulkanDevice, handle->pipelines->transformerXgemm.descriptorSetLayout, &res, handle->descriptorPool
+      handle->vulkanDevice, nchwPipeline->descriptorSetLayout, &res, handle->descriptorPool
     );
     CHECK_VK_MSG("[TransformerMatMulLayer::TransformerMatMulLayer()] allocate descriptorSet", res);
     if(nhwcPipeline->pipeline != VK_NULL_HANDLE) {
@@ -2316,13 +2325,11 @@ struct TransformerMatMulLayer {
       int filterStride = 0;
       int inputStride = paddedNNXYLen * inChannels;
       int outputStride = paddedNNXYLen * outChannels;
-      Pipeline pipeline = handle->pipelines->transformerXgemm;
-
-    vkcompute::transformerXgemmStridedBatchedNN(
-      handle,
-      handle->vulkanDevice,
-        handle->tuneParams,
-        &pipeline,
+      vkcompute::transformerXgemmStridedBatchedNN(
+        handle,
+        handle->vulkanDevice,
+        *nchwParams,
+        nchwPipeline,
         cb,
         descriptorSet,
         paddedNNXYLen, outChannels, inChannels,
@@ -3330,8 +3337,8 @@ struct TransformerAttentionBlock {
     qkvRowStride(handle->getNHWCChannelsPadded(qkvGemmOutChannels, true)),
     qkvProjDesc(makePackedQKVDesc(desc, qkvGemmOutChannels)),
     preLN(new TransformerRMSNormLayer(handle, &desc->preLN)),
-    qkvProj(new TransformerMatMulLayer(handle, &qkvProjDesc, qkvRowStride)),
-    outProj(new TransformerMatMulLayer(handle, &desc->outProj)),
+    qkvProj(new TransformerMatMulLayer(handle, &qkvProjDesc, TransformerXgemmRole::QKV, qkvRowStride)),
+    outProj(new TransformerMatMulLayer(handle, &desc->outProj, TransformerXgemmRole::AttentionOutput)),
     qRoPE(new TransformerApplyRoPELayer(handle, qkvGemmOutChannels)),
     kRoPE(new TransformerApplyRoPELayer(handle, qkvGemmOutChannels)),
     ropeCosTable(nullptr),
@@ -3564,8 +3571,8 @@ struct TransformerFFNBlock {
     )),
     packedLinearDesc(makePackedFFNDesc(desc, packedOutChannels)),
     preLN(new TransformerRMSNormLayer(handle, &desc->preLN)),
-    linear1AndGate(new TransformerMatMulLayer(handle, &packedLinearDesc, packedOutRowStride)),
-    linear2(new TransformerMatMulLayer(handle, &desc->linear2)),
+    linear1AndGate(new TransformerMatMulLayer(handle, &packedLinearDesc, TransformerXgemmRole::FFNInput, packedOutRowStride)),
+    linear2(new TransformerMatMulLayer(handle, &desc->linear2, TransformerXgemmRole::FFNOutput)),
     pointwiseDS(VK_NULL_HANDLE),
     swigluDS(VK_NULL_HANDLE),
     usingTransformerDualGemmSwiGLU(false),

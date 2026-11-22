@@ -232,6 +232,9 @@ namespace vk_shader {
   DEFINE_XGEMM_VARIANT(base##_##mp##4_##np##2_p32s32) \
   DEFINE_XGEMM_VARIANT(base##_##mp##4_##np##4_p32s32)
 
+  DEFINE_XGEMM_WIDTH_VARIANTS(xgemm_batched_sa0_sb0, vwm, vwn)
+  DEFINE_XGEMM_WIDTH_VARIANTS(xgemm_batched_sa0_sb1, vwm, vwn)
+  DEFINE_XGEMM_WIDTH_VARIANTS(xgemm_batched_sa1_sb0, vwm, vwn)
   DEFINE_XGEMM_WIDTH_VARIANTS(xgemm_batched, vwm, vwn)
   DEFINE_XGEMM_DIRECT_WIDTH_VARIANTS(xgemm_direct_batched_tt, vwmd, vwnd)
   DEFINE_XGEMM_WIDTH_VARIANTS(xgemm_strided_batched_nn, vwmd, vwnd)
@@ -631,7 +634,10 @@ namespace vk_shader {
       {spirv_winograd_output_transform_fp32, spirv_winograd_output_transform_fp32_size, &shaderModule_winograd_output_transform_fp32},
       {spirv_winograd_output_transform_p16s16, spirv_winograd_output_transform_p16s16_size, &shaderModule_winograd_output_transform_p16s16, true},
       {spirv_winograd_output_transform_p32s16, spirv_winograd_output_transform_p32s16_size, &shaderModule_winograd_output_transform_p32s16, true},
-      XGEMM_WIDTH_SOURCES(xgemm_batched, vwm, vwn, shaderModule_xgemm_batched_variants)
+      XGEMM_WIDTH_SOURCES(xgemm_batched_sa0_sb0, vwm, vwn, shaderModule_xgemm_batched_variants[0])
+      XGEMM_WIDTH_SOURCES(xgemm_batched_sa0_sb1, vwm, vwn, shaderModule_xgemm_batched_variants[1])
+      XGEMM_WIDTH_SOURCES(xgemm_batched_sa1_sb0, vwm, vwn, shaderModule_xgemm_batched_variants[2])
+      XGEMM_WIDTH_SOURCES(xgemm_batched, vwm, vwn, shaderModule_xgemm_batched_variants[3])
       XGEMM_DIRECT_WIDTH_SOURCES(xgemm_direct_batched_tt, vwmd, vwnd, shaderModule_xgemm_direct_batched_tt_variants)
       XGEMM_WIDTH_SOURCES(xgemm_strided_batched_nn, vwmd, vwnd, shaderModule_xgemm_strided_batched_nn_variants)
       XGEMM_WIDTH_SOURCES(transformer_xgemm, vwmd, vwnd, shaderModule_transformer_xgemm_variants)
@@ -835,6 +841,14 @@ namespace vk_shader {
     if((result = createXgemmBatched(xgemmBatchedFp32, tuneParams.xgemm, tuneParams.xgemm16, tuneParams.vulkan)) != VK_SUCCESS) return result;
     if((result = createXgemmStridedBatched(xgemmStridedBatchedFp32, tuneParams.xgemmDirect, tuneParams.vulkan)) != VK_SUCCESS) return result;
     if((result = createTransformerXgemm(transformerXgemm, tuneParams.transformerXgemm, tuneParams.vulkan)) != VK_SUCCESS) return result;
+    if(!tuneParams.vulkan.shouldUseNHWC) {
+      for(const auto& entry: tuneParams.transformerXgemmRoleParams) {
+        if(tuneParams.getTransformerXgemmState(entry.first) != TuningState::Complete)
+          continue;
+        auto& pipeline = transformerXgemmRolePipelines[entry.first];
+        if((result = createTransformerXgemm(pipeline, entry.second, tuneParams.vulkan)) != VK_SUCCESS) return result;
+      }
+    }
     const bool buildNHWCPipelines = supportsNHWC;
     if((result = createBatchNormMaskIdentity(batchNormMaskIdentity, tuneParams.vulkan, false)) != VK_SUCCESS) return result;
     if((result = createBatchNormMaskRelu(batchNormMaskRelu, tuneParams.vulkan, false)) != VK_SUCCESS) return result;
@@ -961,6 +975,8 @@ namespace vk_shader {
     destroyPipeline(xgemmDirectBatchedTT);
     destroyPipeline(xgemmStridedBatchedFp32);
     destroyPipeline(transformerXgemm);
+    for(auto& entry: transformerXgemmRolePipelines)
+      destroyPipeline(entry.second);
     destroyPipeline(xgemmBatchedFp32);
     destroyPipeline(batchNormMaskIdentity);
     destroyPipeline(batchNormMaskIdentityNHWC);
@@ -1635,10 +1651,8 @@ namespace vk_shader {
       vulkanParams.canUseFP16Storage && vulkanParams.canUseFP16Compute && vulkanParams.shouldUseFP16Storage;
     const bool useFP16Compute = useFP16Storage && vulkanParams.shouldUseFP16Compute;
     const XgemmTuneParams& selectedTuneParams = useFP16Compute ? tuneParams16 : tuneParams;
-    const uint64_t sharedBytes = static_cast<uint64_t>(selectedTuneParams.KWG) *
-      (static_cast<uint64_t>(selectedTuneParams.MWG) + selectedTuneParams.NWG) *
-      (useFP16Storage ? sizeof(half_t) : sizeof(float));
-    if(sharedBytes > deviceInfo.properties.limits.maxComputeSharedMemorySize)
+    if(selectedTuneParams.SA > 1 || selectedTuneParams.SB > 1 ||
+       selectedTuneParams.sharedMemoryBytes(useFP16Storage) > deviceInfo.properties.limits.maxComputeSharedMemorySize)
       return VK_ERROR_INITIALIZATION_FAILED;
 
     auto spec = XGEMMBatchedSpec();
@@ -1660,9 +1674,13 @@ namespace vk_shader {
     const int variant = xgemmVariantIndex(selectedTuneParams.VWM, selectedTuneParams.VWN, precision);
     if(variant < 0)
       return VK_ERROR_INITIALIZATION_FAILED;
+    const char* const variantPrefixes[] = {
+      "xgemm_batched_sa0_sb0", "xgemm_batched_sa0_sb1", "xgemm_batched_sa1_sb0", "xgemm_batched"
+    };
+    const uint32_t staging = (selectedTuneParams.SA << 1) | selectedTuneParams.SB;
     return createPipeline(
-      xgemmVariantName("xgemm_batched", "vwm", "vwn", selectedTuneParams.VWM, selectedTuneParams.VWN, precision),
-      shaderModule_xgemm_batched_variants[variant], 3, sizeof(XGEMMBatchedParams), pipeline,
+      xgemmVariantName(variantPrefixes[staging], "vwm", "vwn", selectedTuneParams.VWM, selectedTuneParams.VWN, precision),
+      shaderModule_xgemm_batched_variants[staging][variant], 3, sizeof(XGEMMBatchedParams), pipeline,
       &specializationInfo, spec.localSizeX, spec.localSizeY, spec.localSizeZ
     );
   }

@@ -95,6 +95,7 @@ realM InitAccRegisters() {
     return realM(ZERO);
 }
 
+#if SA == 1
 void GlobalToLocalA(const int kSizeM, const int tid, const int kwg, const int baseA) {
   const int la0 = tid % MDIMA;
   const int la1 = tid / MDIMA;
@@ -120,6 +121,18 @@ void GlobalToLocalA(const int kSizeM, const int tid, const int kwg, const int ba
   }
 }
 
+realM LocalToPrivateA(const int _mi, const int kg) {
+  int mg = _mi + LocalId0()*(MWI/VWM);
+  return LOADLOCALM(alm,kg*(MWG/VWM) + mg);
+}
+#else
+realM GlobalToPrivateA(const int _mi, const int kSizeM, const int idk, const int baseA) {
+  int idm = _mi + LocalId0()*(MWI/VWM) + GroupId0()*(MWG/VWM);
+  return LOADGLOBALM(agm, baseA + idk*(kSizeM/VWM) + idm);
+}
+#endif
+
+#if SB == 1
 void GlobalToLocalB(const int kSizeN, const int tid, const int kwg, const int baseB) {
   const int lb0 = tid % NDIMB;
   const int lb1 = tid / NDIMB;
@@ -144,15 +157,16 @@ void GlobalToLocalB(const int kSizeN, const int tid, const int kwg, const int ba
   }
 }
 
-realM LocalToPrivateA(const int _mi, const int kg) {
-  int mg = _mi + LocalId0()*(MWI/VWM);
-  return LOADLOCALM(alm,kg*(MWG/VWM) + mg);
-}
-
 realN LocalToPrivateB(const int _ni, const int kg) {
   int ng = _ni + LocalId1()*(NWI/VWN);
   return LOADLOCALN(blm,kg*(NWG/VWN) + ng);
 }
+#else
+realN GlobalToPrivateB(const int _ni, const int kSizeN, const int idk, const int baseB) {
+  int idn = _ni + LocalId1()*(NWI/VWN) + GroupId1()*(NWG/VWN);
+  return LOADGLOBALN(bgm, baseB + idk*(kSizeN/VWN) + idn);
+}
+#endif
 
 /**
 * cvec : target vector to be updated
@@ -201,7 +215,9 @@ void XgemmBody(
   realM apm[MWI/VWM]; // MWI * 1
   realN bpm[NWI/VWN]; // 1 * NWI
   realM cpm[NWI*(MWI/VWM)]; // NWI * MWI
+#if SA == 1 || SB == 1
   volatile int tid = LocalId0() + MDIMC*LocalId1();
+#endif
 
   const int baseA = a_offset / VWM;
   const int baseB = b_offset / VWN;
@@ -218,11 +234,15 @@ void XgemmBody(
   // Loops over all workgroup tiles
   for (int kwg = 0; kwg < kSizeK; kwg += KWG * KREG) {
 
-    // Loads data: off-chip --> local (matrix A)
+#if SA == 1
     GlobalToLocalA(kSizeM, tid, kwg, baseA);
-    // Loads data: off-chip --> local (matrix B)
+#endif
+#if SB == 1
     GlobalToLocalB(kSizeN, tid, kwg, baseB);
+#endif
+#if SA == 1 || SB == 1
     barrier();
+#endif
 
     // Loops over all workitem tiles, unrolled by a factor KWI
     for (int pwi = 0; pwi < KWG * KREG; pwi += KWI * KREG) {
@@ -233,14 +253,21 @@ void XgemmBody(
         // Loads matrix A 
         #pragma unroll
         for (int _mi = 0; _mi < MWI/VWM; _mi += 1) {
-          // Loads data: local --> private (matrix A)
+#if SA == 1
           apm[_mi] = LocalToPrivateA(_mi, kg);
+#else
+          apm[_mi] = GlobalToPrivateA(_mi, kSizeM, kwg + kg, baseA);
+#endif
         }
 
         // Loads matrix B
         #pragma unroll
-    for (int _ni = 0; _ni < NWI/VWN; _ni += 1) {
+        for (int _ni = 0; _ni < NWI/VWN; _ni += 1) {
+#if SB == 1
           bpm[_ni] = LocalToPrivateB(_ni, kg);
+#else
+          bpm[_ni] = GlobalToPrivateB(_ni, kSizeN, kwg + kg, baseB);
+#endif
         }
         // Performs the accumulation (Cpm += Apm * Bpm)
         #pragma unroll
@@ -263,7 +290,9 @@ void XgemmBody(
         }
       }
     }
+#if SA == 1 || SB == 1
     barrier();
+#endif
   }
 
   // Stores an MWG * NWG tile of results

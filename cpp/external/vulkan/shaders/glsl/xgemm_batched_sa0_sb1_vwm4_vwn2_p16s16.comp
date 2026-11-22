@@ -1,0 +1,9 @@
+#version 460
+#define PRECISION 16
+#define PRECISION_STORAGE 16
+#define VWM 4
+#define VWN 2
+
+#define SA 0
+#define SB 1
+#include "xgemm_batched.glsl"

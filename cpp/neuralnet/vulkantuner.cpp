@@ -4,6 +4,7 @@
 #include "../neuralnet/vulkancompute.h"
 
 #include <chrono>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <fstream>
@@ -32,6 +33,16 @@
 using namespace std;
 using namespace vk_shader;
 using namespace vk_shader::tune;
+
+namespace {
+  constexpr array<const char*, TRANSFORMER_XGEMM_ROLE_COUNT> transformerXgemmTunerNames = {
+    "transformerXgemmQKV", "transformerXgemmAttentionOutput", "transformerXgemmFFNInput", "transformerXgemmFFNOutput"
+  };
+
+  bool disableCooperativeMatrix() {
+    return std::getenv("VULKAN_TUNER_DISABLE_COOPERATIVE_MATRIX") != nullptr;
+  }
+}
 
 int VulkanTuner::getPaddedNNXYLen(const VulkanTuneParams& config, bool usingFP16Storage, int logicalXYSize) {
   const auto& mode = config.vulkan;
@@ -529,7 +540,7 @@ VulkanParams VulkanTuner::getHardwareParams(const VulkanDeviceInfo& deviceInfo) 
   params.canUseSubgroup = false;
 #endif
   params.canUseCooperativeMatrix =
-    params.canUseSubgroup &&
+    !disableCooperativeMatrix() && params.canUseSubgroup &&
     deviceInfo.vulkanMemoryModelFeatures.vulkanMemoryModel == VK_TRUE &&
     supportsCooperativeMatrix(deviceInfo);
   return params;
@@ -677,7 +688,8 @@ bool vk_shader::tune::isValidCooperativeMatrixConfig(
 }
 
 namespace {
-  const string VERSION_LINE = Global::strprintf("VERSION=%d", VulkanTuner::TUNER_VERSION);
+  // The cache keeps its existing filename so older files can be upgraded on load.
+  const string VERSION_LINE = "VERSION=39";
 
   template<typename Function>
   class ScopeGuard {
@@ -790,7 +802,7 @@ bool ConvTuneParams::isValid(uint32_t convSize) const {
 
 bool XgemmTuneParams::isValid() const {
   if(MDIMC == 0 || NDIMC == 0 || MWG == 0 || NWG == 0 || KWG == 0 || KWI == 0 || MDIMA == 0 || NDIMB == 0 ||
-     (VWM != 1 && VWM != 2 && VWM != 4) || (VWN != 1 && VWN != 2 && VWN != 4))
+     (VWM != 1 && VWM != 2 && VWM != 4) || (VWN != 1 && VWN != 2 && VWN != 4) || SA > 1 || SB > 1)
     return false;
   const uint64_t workgroupSize = static_cast<uint64_t>(MDIMC) * NDIMC;
   if(workgroupSize == 0 || workgroupSize > 1024)
@@ -806,7 +818,13 @@ bool XgemmTuneParams::isValid() const {
 }
 
 bool XgemmTuneParams::isSimple() const {
-  return MDIMC == MDIMA && NDIMC == NDIMB && VWM == VWN && MWG == NWG;
+  return MDIMC == MDIMA && NDIMC == NDIMB && VWM == VWN && MWG == NWG && SA == SB;
+}
+
+uint64_t XgemmTuneParams::sharedMemoryBytes(bool useFP16Storage) const {
+  const uint64_t tileA = SA ? MWG : 0;
+  const uint64_t tileB = SB ? NWG : 0;
+  return KWG * (tileA + tileB) * (useFP16Storage ? sizeof(half_t) : sizeof(float));
 }
 
 bool XgemmDirectTuneParams::isValid() const {
@@ -1058,6 +1076,10 @@ bool TransformerSpatialRmsNormTuneParams::isValid() const {
 }
 
 bool VulkanTuningProfile::isValid() const {
+  for(const auto& entry: transformerXgemmRoleParams) {
+    if(entry.first == TransformerXgemmRole::Common || !entry.second.isValid())
+      return false;
+  }
   return addChannelBiases.isValid() && pointwise.isValid() && gPool.isValid() &&
          conv3x3.isValid(3) && conv5x5.isValid(5) && hgemmCooperativeMatrix.isValid() &&
          hgemmCooperativeMatrixNHWC.isValid() && transformerHgemmNHWC.isValid() &&
@@ -1069,6 +1091,13 @@ bool VulkanTuningProfile::isValid() const {
 }
 
 bool VulkanTuningProfile::operator==(const VulkanTuningProfile& other) const {
+  const auto directParams = [](const XgemmDirectTuneParams& p) {
+    return tie(p.WGD, p.MDIMCD, p.NDIMCD, p.MDIMAD, p.NDIMBD, p.KWID, p.PADA, p.PADB, p.VWMD, p.VWND);
+  };
+  if(!equal(transformerXgemmRoleParams.begin(), transformerXgemmRoleParams.end(),
+            other.transformerXgemmRoleParams.begin(), other.transformerXgemmRoleParams.end(),
+            [&](const auto& a, const auto& b) { return a.first == b.first && directParams(a.second) == directParams(b.second); }))
+    return false;
   return addChannelBiases.XY_ELTS_PER_THREAD == other.addChannelBiases.XY_ELTS_PER_THREAD &&
          addChannelBiases.NC_ELTS_PER_THREAD == other.addChannelBiases.NC_ELTS_PER_THREAD &&
          pointwise.LOCAL_SIZE == other.pointwise.LOCAL_SIZE &&
@@ -1172,10 +1201,12 @@ bool VulkanTuningProfile::operator==(const VulkanTuningProfile& other) const {
          xgemm.MDIMC == other.xgemm.MDIMC && xgemm.NDIMC == other.xgemm.NDIMC && xgemm.MWG == other.xgemm.MWG &&
          xgemm.NWG == other.xgemm.NWG && xgemm.KWG == other.xgemm.KWG && xgemm.KWI == other.xgemm.KWI && xgemm.MDIMA == other.xgemm.MDIMA &&
          xgemm.NDIMB == other.xgemm.NDIMB && xgemm.VWM == other.xgemm.VWM && xgemm.VWN == other.xgemm.VWN &&
+         xgemm.SA == other.xgemm.SA && xgemm.SB == other.xgemm.SB &&
          xgemm16.MDIMC == other.xgemm16.MDIMC && xgemm16.NDIMC == other.xgemm16.NDIMC &&
          xgemm16.MWG == other.xgemm16.MWG && xgemm16.NWG == other.xgemm16.NWG &&
          xgemm16.KWG == other.xgemm16.KWG && xgemm16.KWI == other.xgemm16.KWI && xgemm16.MDIMA == other.xgemm16.MDIMA &&
          xgemm16.NDIMB == other.xgemm16.NDIMB && xgemm16.VWM == other.xgemm16.VWM && xgemm16.VWN == other.xgemm16.VWN &&
+         xgemm16.SA == other.xgemm16.SA && xgemm16.SB == other.xgemm16.SB &&
          xgemmDirect.WGD == other.xgemmDirect.WGD &&
          xgemmDirect.MDIMCD == other.xgemmDirect.MDIMCD && xgemmDirect.NDIMCD == other.xgemmDirect.NDIMCD &&
          xgemmDirect.MDIMAD == other.xgemmDirect.MDIMAD && xgemmDirect.NDIMBD == other.xgemmDirect.NDIMBD &&
@@ -1227,7 +1258,19 @@ bool VulkanTuningProfile::operator==(const VulkanTuningProfile& other) const {
          spatialRMSNorm.APPLY_ELTS_PER_THREAD == other.spatialRMSNorm.APPLY_ELTS_PER_THREAD;
 }
 
+TuningState VulkanTuneParams::getTransformerXgemmState(TransformerXgemmRole role) const {
+  if(role == TransformerXgemmRole::Common)
+    return TuningState::Inherited;
+  const auto record = tuningRecords.find(transformerXgemmTunerNames[static_cast<size_t>(role)]);
+  return record == tuningRecords.end() ? TuningState::Inherited : record->second.completed;
+}
+
 bool VulkanTuneParams::isValid() const {
+  for(size_t i = 0; i < TRANSFORMER_XGEMM_ROLE_COUNT; i++) {
+    const auto role = static_cast<TransformerXgemmRole>(i);
+    if(getTransformerXgemmState(role) == TuningState::Complete && transformerXgemmRoleParams.count(role) == 0)
+      return false;
+  }
   if(transformerCooperativeMatrixNCHW.COOP_USE_NV2 != 0)
     return false;
   if(vulkan.shouldUseFP16Storage &&
@@ -1294,16 +1337,21 @@ namespace {
     WRITE("xgemmDirect.PADB", profile.xgemmDirect.PADB);
     WRITE("xgemmDirect.VWMD", profile.xgemmDirect.VWMD);
     WRITE("xgemmDirect.VWND", profile.xgemmDirect.VWND);
-    WRITE("transformerXgemm.WGD", profile.transformerXgemm.WGD);
-    WRITE("transformerXgemm.MDIMCD", profile.transformerXgemm.MDIMCD);
-    WRITE("transformerXgemm.NDIMCD", profile.transformerXgemm.NDIMCD);
-    WRITE("transformerXgemm.MDIMAD", profile.transformerXgemm.MDIMAD);
-    WRITE("transformerXgemm.NDIMBD", profile.transformerXgemm.NDIMBD);
-    WRITE("transformerXgemm.KWID", profile.transformerXgemm.KWID);
-    WRITE("transformerXgemm.PADA", profile.transformerXgemm.PADA);
-    WRITE("transformerXgemm.PADB", profile.transformerXgemm.PADB);
-    WRITE("transformerXgemm.VWMD", profile.transformerXgemm.VWMD);
-    WRITE("transformerXgemm.VWND", profile.transformerXgemm.VWND);
+    const auto writeProjection = [&](const string& name, const XgemmDirectTuneParams& p) {
+      writeParam(out, name + ".WGD", p.WGD);
+      writeParam(out, name + ".MDIMCD", p.MDIMCD);
+      writeParam(out, name + ".NDIMCD", p.NDIMCD);
+      writeParam(out, name + ".MDIMAD", p.MDIMAD);
+      writeParam(out, name + ".NDIMBD", p.NDIMBD);
+      writeParam(out, name + ".KWID", p.KWID);
+      writeParam(out, name + ".PADA", p.PADA);
+      writeParam(out, name + ".PADB", p.PADB);
+      writeParam(out, name + ".VWMD", p.VWMD);
+      writeParam(out, name + ".VWND", p.VWND);
+    };
+    writeProjection("transformerXgemm", profile.transformerXgemm);
+    for(const auto& entry: profile.transformerXgemmRoleParams)
+      writeProjection(transformerXgemmTunerNames[static_cast<size_t>(entry.first)], entry.second);
 #define WRITE_XGEMM(name, params) \
     WRITE(name ".MWG", params.MWG); \
     WRITE(name ".NWG", params.NWG); \
@@ -1314,7 +1362,9 @@ namespace {
     WRITE(name ".MDIMA", params.MDIMA); \
     WRITE(name ".NDIMB", params.NDIMB); \
     WRITE(name ".VWM", params.VWM); \
-    WRITE(name ".VWN", params.VWN)
+    WRITE(name ".VWN", params.VWN); \
+    WRITE(name ".SA", params.SA); \
+    WRITE(name ".SB", params.SB)
     WRITE_XGEMM("xgemm", profile.xgemm);
     WRITE_XGEMM("xgemm16", profile.xgemm16);
 #undef WRITE_XGEMM
@@ -1490,7 +1540,7 @@ void VulkanTuneParams::save(const string& filename, const VulkanTuneParams& conf
   writeTuningProfile(out, "", static_cast<const VulkanTuningProfile&>(config));
   for(const auto& entry: config.tuningRecords) {
     const string prefix = "tuning." + entry.first;
-    writeParam(out, prefix + ".completed", entry.second.completed);
+    writeParam(out, prefix + ".completed", static_cast<uint32_t>(entry.second.completed));
   }
   out.flush();
   out.close();
@@ -1500,16 +1550,18 @@ void VulkanTuneParams::save(const string& filename, const VulkanTuneParams& conf
   temporaryFileGuard.dismiss();
 }
 
-VulkanTuneParams VulkanTuneParams::load(const string& filename) {
+VulkanTuneParams VulkanTuneParams::load(const string& filename, bool* needsRewrite) {
   vector<string> lines = FileUtils::readFileLines(filename, '\n');
   map<string, string> values;
   bool foundVersion = false;
+  bool legacy = false;
   for(const string& rawLine: lines) {
     string line = Global::trim(Global::stripComments(rawLine));
     if(line.empty())
       continue;
     if(!foundVersion) {
-      if(line != VERSION_LINE && line != "VERSION=37" && line != "VERSION=36")
+      legacy = line == "VERSION=38" || line == "VERSION=37" || line == "VERSION=36";
+      if(line != VERSION_LINE && !legacy)
         throw IOError(
           "VulkanTuneParams::load: expected first line to be " + string(VERSION_LINE) + " in " + filename
         );
@@ -1551,18 +1603,27 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename) {
   }
   for(auto& entry: tuningRecords) {
     const string prefix = "tuning." + entry.first;
-    entry.second.completed = getBoolParam(metadata, prefix + ".completed", filename);
+    const uint32_t value = getParam(metadata, prefix + ".completed", filename);
+    const bool role = find(transformerXgemmTunerNames.begin(), transformerXgemmTunerNames.end(), entry.first) !=
+      transformerXgemmTunerNames.end();
+    if(value > (role && !legacy ? 2u : 1u))
+      throw IOError("VulkanTuneParams::load: invalid completion state for " + entry.first + " in " + filename);
+    entry.second.completed = static_cast<TuningState>(value);
   }
   const bool nv2Parameters = values.count("transformerCooperativeMatrixNCHW.COOP_USE_NV2") != 0 &&
     values.count("transformerCooperativeMatrixNHWC.COOP_USE_NV2") != 0;
   const bool stageParameter = values.count("transformerDualGemmSwiGLU.STAGES") != 0;
   const bool preNormParameters = values.count("transformerPreNorm.MODE") != 0;
   const bool transformerXgemmParameters = values.count("transformerXgemm.WGD") != 0;
+  const size_t xgemmStagingParameters = 2 * (values.count("xgemm.SA") + values.count("xgemm16.SA"));
+  size_t transformerRoleParameters = 0;
+  for(const string name: transformerXgemmTunerNames)
+    transformerRoleParameters += (legacy ? values.count(name + ".profile") : 0) + 10 * values.count(name + ".WGD");
   if(values.size() != (nv2Parameters ? 175 : 173) + (stageParameter ? 1 : 0) + (preNormParameters ? 4 : 0) +
-     (transformerXgemmParameters ? 10 : 0))
+     (transformerXgemmParameters ? 10u : 0u) + transformerRoleParameters + xgemmStagingParameters)
     throw IOError("VulkanTuneParams::load: unexpected number of parameters in " + filename);
 
-  const auto readProfile = [&](const string& prefix, VulkanTuningProfile& profile) {
+  const auto readProfile = [&](const string& prefix, VulkanTuneParams& profile) {
     const auto read = [&](const string& name) {
       return getParam(values, prefix.empty() ? name : prefix + "." + name, filename);
     };
@@ -1576,18 +1637,58 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename) {
     profile.xgemmDirect.PADB = read("xgemmDirect.PADB");
     profile.xgemmDirect.VWMD = read("xgemmDirect.VWMD");
     profile.xgemmDirect.VWND = read("xgemmDirect.VWND");
-    profile.transformerXgemm = profile.xgemmDirect;
-    if(transformerXgemmParameters) {
-      profile.transformerXgemm.WGD = read("transformerXgemm.WGD");
-      profile.transformerXgemm.MDIMCD = read("transformerXgemm.MDIMCD");
-      profile.transformerXgemm.NDIMCD = read("transformerXgemm.NDIMCD");
-      profile.transformerXgemm.MDIMAD = read("transformerXgemm.MDIMAD");
-      profile.transformerXgemm.NDIMBD = read("transformerXgemm.NDIMBD");
-      profile.transformerXgemm.KWID = read("transformerXgemm.KWID");
-      profile.transformerXgemm.PADA = read("transformerXgemm.PADA");
-      profile.transformerXgemm.PADB = read("transformerXgemm.PADB");
-      profile.transformerXgemm.VWMD = read("transformerXgemm.VWMD");
-      profile.transformerXgemm.VWND = read("transformerXgemm.VWND");
+    const auto readProjection = [&](const string& name) {
+      XgemmDirectTuneParams p;
+      p.WGD = read(name + ".WGD");
+      p.MDIMCD = read(name + ".MDIMCD");
+      p.NDIMCD = read(name + ".NDIMCD");
+      p.MDIMAD = read(name + ".MDIMAD");
+      p.NDIMBD = read(name + ".NDIMBD");
+      p.KWID = read(name + ".KWID");
+      p.PADA = read(name + ".PADA");
+      p.PADB = read(name + ".PADB");
+      p.VWMD = read(name + ".VWMD");
+      p.VWND = read(name + ".VWND");
+      return p;
+    };
+    profile.transformerXgemm = transformerXgemmParameters ? readProjection("transformerXgemm") : profile.xgemmDirect;
+    array<TransformerXgemmRole, TRANSFORMER_XGEMM_ROLE_COUNT> oldOwners;
+    oldOwners.fill(TransformerXgemmRole::Common);
+    for(size_t i = 0; i < transformerXgemmTunerNames.size(); i++) {
+      const string name = transformerXgemmTunerNames[i];
+      const auto role = static_cast<TransformerXgemmRole>(i);
+      if(legacy && values.count(name + ".profile") != 0) {
+        const size_t owner = read(name + ".profile");
+        if(owner >= TRANSFORMER_XGEMM_ROLE_COUNT)
+          throw IOError("VulkanTuneParams::load: invalid Transformer XGEMM profile " + name + " in " + filename);
+        oldOwners[i] = static_cast<TransformerXgemmRole>(owner);
+      }
+      if(values.count(name + ".WGD") != 0)
+        profile.transformerXgemmRoleParams.emplace(role, readProjection(name));
+    }
+    if(legacy) {
+      const auto oldRecords = profile.tuningRecords;
+      const auto oldParams = std::move(profile.transformerXgemmRoleParams);
+      profile.transformerXgemmRoleParams.clear();
+      for(size_t i = 0; i < oldOwners.size(); i++) {
+        const auto owner = oldOwners[i];
+        auto& state = profile.tuningRecords[transformerXgemmTunerNames[i]].completed;
+        if(owner == TransformerXgemmRole::Common) {
+          state = TuningState::Inherited;
+          continue;
+        }
+        const size_t ownerIndex = static_cast<size_t>(owner);
+        if(oldOwners[ownerIndex] != owner)
+          throw IOError("VulkanTuneParams::load: invalid Transformer XGEMM profile owner in " + filename);
+        const auto record = oldRecords.find(transformerXgemmTunerNames[ownerIndex]);
+        state = record == oldRecords.end() ? TuningState::Pending : record->second.completed;
+        const auto stored = oldParams.find(owner);
+        const auto role = static_cast<TransformerXgemmRole>(i);
+        if(stored != oldParams.end())
+          profile.transformerXgemmRoleParams.emplace(role, stored->second);
+        else if(state == TuningState::Complete)
+          profile.transformerXgemmRoleParams.emplace(role, profile.transformerXgemm);
+      }
     }
 #define READ_XGEMM(name, params) \
     params.MWG = read(name ".MWG"); \
@@ -1599,7 +1700,11 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename) {
     params.MDIMA = read(name ".MDIMA"); \
     params.NDIMB = read(name ".NDIMB"); \
     params.VWM = read(name ".VWM"); \
-    params.VWN = read(name ".VWN")
+    params.VWN = read(name ".VWN"); \
+    if(values.count(name ".SA") != 0) { \
+      params.SA = read(name ".SA"); \
+      params.SB = read(name ".SB"); \
+    }
     READ_XGEMM("xgemm", profile.xgemm);
     READ_XGEMM("xgemm16", profile.xgemm16);
 #undef READ_XGEMM
@@ -1757,7 +1862,7 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename) {
     "vulkan.shouldUseTransformerCooperativeMatrixNHWC",
     filename
   );
-  readProfile("", static_cast<VulkanTuningProfile&>(config));
+  readProfile("", config);
   const bool useCooperativeMatrix = config.vulkan.shouldUseCooperativeMatrix &&
     config.vulkan.canUseCooperativeMatrix && config.vulkan.canUseFP16Storage &&
     config.vulkan.canUseFP16Compute && config.vulkan.shouldUseFP16Storage &&
@@ -1767,6 +1872,8 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename) {
     config.vulkan.shouldUseTransformerDualGemmSwiGLU && useCooperativeMatrix;
   if(!config.isValid())
     throw IOError("VulkanTuneParams::load: parameters are invalid in " + filename);
+  if(needsRewrite != nullptr)
+    *needsRewrite = legacy;
   return config;
 }
 
@@ -1803,11 +1910,11 @@ namespace {
         modelInfo.transformerRopeTheta = attn->ropeTheta;
         modelInfo.transformerRopeFreqs = attn->ropeFreqs;
         modelInfo.transformerProjections.push_back({attn->qProj.inChannels,
-          attn->qProj.outChannels + attn->kProj.outChannels + attn->vProj.outChannels, true});
+           attn->qProj.outChannels + attn->kProj.outChannels + attn->vProj.outChannels, true, false, TransformerXgemmRole::QKV});
         modelInfo.transformerProjections.push_back(
           {attn->outProj.inChannels,
           attn->outProj.outChannels,
-          false}
+           false, false, TransformerXgemmRole::AttentionOutput}
         );
       }
       else if(block.first == TRANSFORMER_FFN_BLOCK_KIND) {
@@ -1819,11 +1926,12 @@ namespace {
           addChannelCase(modelInfo.swiGLUChannels, ffn->ffnChannels);
         modelInfo.transformerFFNChannels = ffn->ffnChannels;
         modelInfo.transformerProjections.push_back({ffn->linear1.inChannels,
-          ffn->linear1.outChannels + (ffn->useSwiGLU ? ffn->linearGate.outChannels : 0), true, ffn->useSwiGLU});
+           ffn->linear1.outChannels + (ffn->useSwiGLU ? ffn->linearGate.outChannels : 0), true, ffn->useSwiGLU,
+           TransformerXgemmRole::FFNInput});
         modelInfo.transformerProjections.push_back(
           {ffn->linear2.inChannels,
           ffn->linear2.outChannels,
-          false}
+           false, false, TransformerXgemmRole::FFNOutput}
         );
       }
       else if(block.first == NESTED_BOTTLENECK_BLOCK_KIND) {
@@ -1982,13 +2090,13 @@ VulkanTuner::defaultFileName(
       gpuNameForFile += c;
   }
   return Global::strprintf(
-    "tune%d_gpu%s_x%d_y%d_c%d_mv%d.txt",
+    "tune%d_gpu%s_x%d_y%d_c%d_mv%d%s.txt",
     TUNER_VERSION,
     gpuNameForFile.c_str(),
     nnXLen,
     nnYLen,
     trunkNumChannels,
-    modelVersion);
+    modelVersion, disableCooperativeMatrix() ? "_scalar" : "");
 }
 
 string
@@ -2164,6 +2272,7 @@ namespace {
     bool recheckAttentionFinalists = false;
     bool preserveGemmMeasurementOrder = false;
     vector<float>* transformerXgemmCpuReference = nullptr;
+    const vector<VulkanTuner::GemmTuneCase>* transformerXgemmCases = nullptr;
     const VulkanTuneParams* selectedGemmConfig = nullptr;
     map<string, VulkanTuneParams::TuningRecord>* tuningRecords = nullptr;
     bool onlyMissing = false;
@@ -2367,6 +2476,35 @@ namespace {
     return cases;
   }
 
+  vector<GemmTuneCase> getScalarProjectionCases(
+    const TuningContext& context,
+    const VulkanTuneParams& config,
+    const function<bool(TransformerXgemmRole)>& includeRole
+  ) {
+    vector<GemmTuneCase> cases;
+    if(config.vulkan.shouldUseNHWC)
+      return cases;
+    const bool fp16Storage = config.vulkan.canUseFP16Storage && config.vulkan.canUseFP16Compute &&
+      config.vulkan.shouldUseFP16Storage;
+    const int spatial = VulkanTuner::getPaddedNNXYLen(config, fp16Storage, context.nnXLen * context.nnYLen);
+    for(const auto& projection: context.modelInfo.transformerProjections) {
+      if(!includeRole(projection.role))
+        continue;
+      const int k = projection.inChannels;
+      const int n = projection.packedOutput
+        ? VulkanTuner::getPackedProjectionOutChannels(config, fp16Storage, spatial, k, projection.outChannels)
+        : projection.outChannels;
+      const auto existing = find_if(cases.begin(), cases.end(), [&](const GemmTuneCase& c) {
+        return c.inChannels == k && c.outChannels == n;
+      });
+      if(existing == cases.end())
+        cases.push_back({k, n, 1.0});
+      else
+        existing->weight += 1.0;
+    }
+    return cases;
+  }
+
   vector<GemmTuneCase> getTunerGemmTuneCases(
     const string& tunerName,
     const TuningContext& context
@@ -2386,9 +2524,13 @@ namespace {
       }
       return cases;
     }
-    if(tunerName == "transformerXgemm")
-      return VulkanTuner::getGemmTuningCases(tunerName, context.modelInfo,
-        context.selectedGemmConfig != nullptr ? *context.selectedGemmConfig : VulkanTuneParams());
+    if(tunerName == "transformerXgemm") {
+      if(context.transformerXgemmCases != nullptr)
+        return *context.transformerXgemmCases;
+      return getScalarProjectionCases(context,
+        context.selectedGemmConfig != nullptr ? *context.selectedGemmConfig : VulkanTuneParams(),
+        [](TransformerXgemmRole) { return true; });
+    }
     if(context.selectedGemmConfig != nullptr && !context.modelInfo.gemmLayers.empty())
       return VulkanTuner::getGemmTuningCases(tunerName, context.modelInfo, *context.selectedGemmConfig);
     const bool direct = tunerName == "xgemmDirect" || tunerName == "hgemmCooperativeMatrixNCHW";
@@ -2659,6 +2801,8 @@ namespace {
       add("NDIMB", params.NDIMB);
       add("VWM", params.VWM);
       add("VWN", params.VWN);
+      add("SA", params.SA);
+      add("SB", params.SB);
     }
     else if(tunerName == "hgemmCooperativeMatrix") {
       add("MWARP", config.hgemmCooperativeMatrix.MWARP);
@@ -2878,13 +3022,15 @@ namespace {
   void initializeTuningRecords(map<string, VulkanTuneParams::TuningRecord>& records) {
     for(const string& name: tuningNames())
       records.emplace(name, VulkanTuneParams::TuningRecord());
+    for(const char* name: transformerXgemmTunerNames)
+      records.emplace(name, VulkanTuneParams::TuningRecord{TuningState::Inherited});
   }
 
   bool tuningComplete(const string& name, const TuningContext& context) {
     if(context.tuningRecords == nullptr)
       return false;
     const auto found = context.tuningRecords->find(name);
-    return found != context.tuningRecords->end() && found->second.completed;
+    return found != context.tuningRecords->end() && found->second.completed == TuningState::Complete;
   }
 
   void requireTuningDevice(const TuningContext& context, const string& work, const string& detail = "") {
@@ -2899,7 +3045,7 @@ namespace {
   void recordTuning(const string& name, const TuningContext& context) {
     requireTuningDevice(context, name);
     if(context.tuningRecords != nullptr)
-      (*context.tuningRecords)[name].completed = true;
+      (*context.tuningRecords)[name].completed = TuningState::Complete;
   }
 
   void logTuningStart(const TuningContext& context, const string& tunerName) {
@@ -3177,7 +3323,7 @@ namespace {
         plan.kernelName == "hgemmCooperativeMatrixNCHW" || useNCHWCooperativeMatrix || cooperativePadding;
       const bool attentionUseFP16Storage = config.vulkan.canUseFP16Storage &&
         config.vulkan.canUseFP16Compute && config.vulkan.shouldUseFP16Storage;
-      const size_t xySize = packedScalarAttention
+      const size_t xySize = packedScalarAttention || plan.kernelName == "transformerXgemm"
         ? VulkanTuner::getPaddedNNXYLen(config, attentionUseFP16Storage, static_cast<int>(logicalXYSize))
         : (useNHWC || usePaddedNCHWXY ? nhwcSpatialSize : logicalXYSize);
 
@@ -6768,6 +6914,13 @@ namespace {
             break;
           }
 
+          const char* dispatchName = nullptr;
+          array<uint32_t, 3> dispatchGroups{};
+          const auto dispatch = [&](const char* name, uint32_t x, uint32_t y, uint32_t z) {
+            dispatchName = name;
+            dispatchGroups = {x, y, z};
+            vkCmdDispatch(commandBuffer, x, y, z);
+          };
           if(which <= 3) {
             VulkanBuffer* other = (which == 0 || which == 1) ? matrixA : matrixB;
             result = updateXgemmDescriptors(buffer, other, buffer2);
@@ -6796,8 +6949,8 @@ namespace {
               commandBuffer, pipelines->xgemmStridedBatchedFp32.layout,
               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params
             );
-            vkCmdDispatch(
-              commandBuffer,
+            dispatch(
+              "xgemmDirect",
               (mSize + xgemmParams.WGD - 1) / xgemmParams.WGD,
               (nSize + xgemmParams.WGD - 1) / xgemmParams.WGD,
               batchSize
@@ -6827,8 +6980,8 @@ namespace {
               commandBuffer, pipelines->addPointWise.layout,
               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params
             );
-            vkCmdDispatch(
-              commandBuffer,
+            dispatch(
+              "pointwise",
               (params.size + pointwiseParams.ELTS_PER_THREAD * pipelines->addPointWise.localSizeX - 1) /
                 (pointwiseParams.ELTS_PER_THREAD * pipelines->addPointWise.localSizeX),
               1, 1
@@ -6856,16 +7009,25 @@ namespace {
             reportFailure("could not reset dummy fence: " + vk_helper::vkErrorToString(result));
             break;
           }
+          const auto reportSubmissionFailure = [&](const char* stage) {
+            const char* firstLossStage = device->deviceLossStage.load();
+            if(result == VK_ERROR_DEVICE_LOST && (firstLossStage == nullptr || strcmp(firstLossStage, stage) != 0))
+              return;
+            string message = string(stage) + ": " + vk_helper::vkErrorToString(result);
+            if(dispatchName != nullptr)
+              message += ", " + string(dispatchName) + " FP32 groups=" + to_string(dispatchGroups[0]) + "x" +
+                to_string(dispatchGroups[1]) + "x" + to_string(dispatchGroups[2]);
+            reportFailure(message);
+          };
           result = vk_helper::submitCommandBuffers(device, {commandBuffer}, fence, device->dummyQueue);
           if(result != VK_SUCCESS) {
-            if(result != VK_ERROR_DEVICE_LOST)
-              reportFailure("could not submit dummy command buffer: " + vk_helper::vkErrorToString(result));
+            reportSubmissionFailure("dummy vkQueueSubmit");
             break;
           }
-          result = vk_helper::waitForFence(device, fence, "dummy vkWaitForFences");
+          const char* waitStage = "dummy vkWaitForFences";
+          result = vk_helper::waitForFence(device, fence, waitStage);
           if(result != VK_SUCCESS) {
-            if(result != VK_ERROR_DEVICE_LOST)
-              reportFailure("could not wait for dummy command buffer: " + vk_helper::vkErrorToString(result));
+            reportSubmissionFailure(waitStage);
             break;
           }
 
@@ -7633,11 +7795,13 @@ namespace {
     }
   }
 
-  void tuneTransformerXgemm(const TuningContext& context, VulkanTuneParams& config) {
+  void tuneTransformerXgemm(
+    const TuningContext& context, VulkanTuneParams& config, const string& name = "transformerXgemm"
+  ) {
     if(usesGenericNHWC(config) || context.modelInfo.transformerProjections.empty() ||
-       (context.onlyMissing && tuningComplete("transformerXgemm", context)))
+       (context.onlyMissing && tuningComplete(name, context)))
       return;
-    logTuningStart(context, "transformerXgemm");
+    logTuningStart(context, name);
     vector<float> cpuReference;
     validateTransformerXgemm(context, config, cpuReference);
     TuningContext projection = context;
@@ -7699,7 +7863,7 @@ namespace {
       }
     }
     config.transformerXgemm = best.transformerXgemm;
-    recordTuning("transformerXgemm", context);
+    recordTuning(name, context);
     if(context.logger != nullptr)
       context.logger->write("Transformer XGEMM selected after6 balanced rounds, warmup20/timed96, "
         "minimum ratio1.02 and5/6 wins: " + describeTuningParams("transformerXgemm", best));
@@ -8675,10 +8839,13 @@ namespace {
            isValidCooperativeMatrixTuneParams(context, config.hgemmCooperativeMatrixNCHW);
   }
 
-  struct XgemmTuner {
-    static string name() { return "xgemm"; }
+  template<bool FP16Compute>
+  struct WinogradXgemmTuner {
+    static constexpr auto params = FP16Compute ? &VulkanTuningProfile::xgemm16 : &VulkanTuningProfile::xgemm;
 
-    static bool isValid(const VulkanTuneParams& config) { return config.xgemm.isValid(); }
+    static string name() { return FP16Compute ? "xgemm16" : "xgemm"; }
+    static bool isValid(const VulkanTuneParams& config) { return (config.*params).isValid(); }
+
     static XgemmTuneParams openCLReferenceParams() {
       XgemmTuneParams result;
       result.MDIMC = 1;
@@ -8691,12 +8858,14 @@ namespace {
       result.NDIMB = 1;
       result.VWM = 1;
       result.VWN = 1;
+      result.SA = 0;
+      result.SB = 0;
       return result;
     }
 
     static VulkanTuneParams reference(const VulkanTuneParams& current, const VulkanTuneParams&) {
       VulkanTuneParams result = current;
-      result.xgemm = openCLReferenceParams();
+      result.*params = openCLReferenceParams();
       return result;
     }
 
@@ -8706,69 +8875,39 @@ namespace {
       const TuningContext&
     ) {
       vector<VulkanTuneParams> configs = {current};
-      addCandidates(
-        configs,
-        full ? vector<int>{8,16,32,64,128} : vector<int>{16,32,64},
-        [](VulkanTuneParams& p, int v) { p.xgemm.MWG = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{8,16,32,64,128} : vector<int>{16,32,64},
-        [](VulkanTuneParams& p, int v) { p.xgemm.NWG = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{8,16,32} : vector<int>{16,32},
-        [](VulkanTuneParams& p, int v) { p.xgemm.KWG = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{1,2,8} : vector<int>{1,2},
-        [](VulkanTuneParams& p, int v) { p.xgemm.KWI = v; }
-      );
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm.MDIMC = v; });
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm.NDIMC = v; });
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm.MDIMA = v; });
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm.NDIMB = v; });
-      // Vulkan provides width-specific targets for 1, 2, and 4; OpenCL's 8 has no target.
-      addCandidates(
-        configs,
-        full ? vector<int>{1,2,4} : vector<int>{2,4},
-        [](VulkanTuneParams& p, int v) { p.xgemm.VWM = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{1,2,4} : vector<int>{2,4},
-        [](VulkanTuneParams& p, int v) { p.xgemm.VWN = v; }
-      );
+      const auto add = [&](const vector<int>& values, uint32_t XgemmTuneParams::* field) {
+        addCandidates(configs, values, [field](VulkanTuneParams& p, int v) { (p.*params).*field = v; });
+      };
+      add(full ? vector<int>{8,16,32,64,128} : vector<int>{16,32,64}, &XgemmTuneParams::MWG);
+      add(full ? vector<int>{8,16,32,64,128} : vector<int>{16,32,64}, &XgemmTuneParams::NWG);
+      add(full ? vector<int>{8,16,32} : vector<int>{16,32}, &XgemmTuneParams::KWG);
+      add({8,16,32}, &XgemmTuneParams::MDIMC);
+      add({8,16,32}, &XgemmTuneParams::NDIMC);
+      add({8,16,32}, &XgemmTuneParams::MDIMA);
+      add({8,16,32}, &XgemmTuneParams::NDIMB);
+      add(full ? vector<int>{2,8} : vector<int>{2}, &XgemmTuneParams::KWI);
+      // The Vulkan shaders provide width-specific targets for 1, 2, and 4.
+      add(full ? vector<int>{1,2,4} : vector<int>{2,4}, &XgemmTuneParams::VWM);
+      add(full ? vector<int>{1,2,4} : vector<int>{2,4}, &XgemmTuneParams::VWN);
       configs.erase(
-        remove_if(
-          configs.begin(),
-          configs.end(),
-          [](const VulkanTuneParams& p) { return !p.xgemm.isValid(); }
-        ),
+        remove_if(configs.begin(), configs.end(), [](const VulkanTuneParams& p) { return !isValid(p); }),
         configs.end()
       );
+      add({0,1}, &XgemmTuneParams::SA);
+      add({0,1}, &XgemmTuneParams::SB);
       if(!full) {
         configs.erase(
-          remove_if(
-            configs.begin(),
-            configs.end(),
-            [](const VulkanTuneParams& p) { return !p.xgemm.isSimple(); }
-          ),
+          remove_if(configs.begin(), configs.end(), [](const VulkanTuneParams& p) { return !(p.*params).isSimple(); }),
           configs.end()
         );
       }
-      VulkanTuneParams slightlyTunedConfig = current;
-      slightlyTunedConfig.xgemm = openCLReferenceParams();
-      slightlyTunedConfig.xgemm.MDIMC = 8;
-      slightlyTunedConfig.xgemm.NDIMC = 8;
-      slightlyTunedConfig.xgemm.MDIMA = 8;
-      slightlyTunedConfig.xgemm.NDIMB = 8;
+
+      VulkanTuneParams slightlyTunedConfig = reference(current, current);
+      XgemmTuneParams& first = slightlyTunedConfig.*params;
+      first.MDIMC = first.NDIMC = first.MDIMA = first.NDIMB = 8;
       VulkanTuneParams slightlyTunedConfig2 = slightlyTunedConfig;
-      slightlyTunedConfig2.xgemm.MWG = 16;
-      slightlyTunedConfig2.xgemm.NWG = 16;
-      slightlyTunedConfig2.xgemm.KWG = 16;
+      XgemmTuneParams& second = slightlyTunedConfig2.*params;
+      second.MWG = second.NWG = second.KWG = 16;
       configs.insert(configs.begin(), slightlyTunedConfig2);
       configs.insert(configs.begin(), slightlyTunedConfig);
       configs.insert(configs.begin(), current);
@@ -8792,6 +8931,9 @@ namespace {
       return result;
     }
   };
+
+  using XgemmTuner = WinogradXgemmTuner<false>;
+  using Xgemm16Tuner = WinogradXgemmTuner<true>;
 
   template<>
   struct StopsOnReferenceImplFail<XgemmTuner> {
@@ -8800,128 +8942,11 @@ namespace {
     }
   };
 
-  struct Xgemm16Tuner {
-    static string name() { return "xgemm16"; }
-
-    static bool isValid(const VulkanTuneParams& config) { return config.xgemm16.isValid(); }
-    static XgemmTuneParams openCLReferenceParams() {
-      XgemmTuneParams result;
-      result.MDIMC = 1;
-      result.NDIMC = 1;
-      result.MWG = 8;
-      result.NWG = 8;
-      result.KWG = 8;
-      result.KWI = 1;
-      result.MDIMA = 1;
-      result.NDIMB = 1;
-      result.VWM = 1;
-      result.VWN = 1;
-      return result;
-    }
-
-    static VulkanTuneParams reference(const VulkanTuneParams& current, const VulkanTuneParams&) {
-      VulkanTuneParams result = current;
-      result.xgemm16 = openCLReferenceParams();
-      return result;
-    }
-
-    static vector<VulkanTuneParams> candidates(
-      const VulkanTuneParams& current,
-      bool full,
-      const TuningContext&
-    ) {
-      vector<VulkanTuneParams> configs = {current};
-      addCandidates(
-        configs,
-        full ? vector<int>{8,16,32,64,128} : vector<int>{16,32,64},
-        [](VulkanTuneParams& p, int v) { p.xgemm16.MWG = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{8,16,32,64,128} : vector<int>{16,32,64},
-        [](VulkanTuneParams& p, int v) { p.xgemm16.NWG = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{8,16,32} : vector<int>{16,32},
-        [](VulkanTuneParams& p, int v) { p.xgemm16.KWG = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{1,2,8} : vector<int>{1,2},
-        [](VulkanTuneParams& p, int v) { p.xgemm16.KWI = v; }
-      );
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm16.MDIMC = v; });
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm16.NDIMC = v; });
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm16.MDIMA = v; });
-      addCandidates(configs, vector<int>{8,16,32}, [](VulkanTuneParams& p, int v) { p.xgemm16.NDIMB = v; });
-      addCandidates(
-        configs,
-        full ? vector<int>{1,2,4} : vector<int>{2,4},
-        [](VulkanTuneParams& p, int v) { p.xgemm16.VWM = v; }
-      );
-      addCandidates(
-        configs,
-        full ? vector<int>{1,2,4} : vector<int>{2,4},
-        [](VulkanTuneParams& p, int v) { p.xgemm16.VWN = v; }
-      );
-      configs.erase(
-        remove_if(
-          configs.begin(),
-          configs.end(),
-          [](const VulkanTuneParams& p) { return !p.xgemm16.isValid(); }
-        ),
-        configs.end()
-      );
-      if(!full) {
-        configs.erase(
-          remove_if(
-            configs.begin(),
-            configs.end(),
-            [](const VulkanTuneParams& p) { return !p.xgemm16.isSimple(); }
-          ),
-          configs.end()
-        );
-      }
-
-      VulkanTuneParams slightlyTunedConfig = current;
-      slightlyTunedConfig.xgemm16 = openCLReferenceParams();
-      slightlyTunedConfig.xgemm16.MDIMC = 8;
-      slightlyTunedConfig.xgemm16.NDIMC = 8;
-      slightlyTunedConfig.xgemm16.MDIMA = 8;
-      slightlyTunedConfig.xgemm16.NDIMB = 8;
-      VulkanTuneParams slightlyTunedConfig2 = slightlyTunedConfig;
-      slightlyTunedConfig2.xgemm16.MWG = 16;
-      slightlyTunedConfig2.xgemm16.NWG = 16;
-      slightlyTunedConfig2.xgemm16.KWG = 16;
-      configs.insert(configs.begin(), slightlyTunedConfig2);
-      configs.insert(configs.begin(), slightlyTunedConfig);
-      configs.insert(configs.begin(), current);
-      return configs;
-    }
-
-    static VkResult create(
-      const TuningContext&,
-      const VulkanTuneParams& config,
-      vk_shader::ComputePipelines& pipelines,
-      vector<const Pipeline*>& targets
-    ) {
-      VkResult result = pipelines.createXgemmBatched(
-        pipelines.xgemmBatchedFp32,
-        config.xgemm,
-        config.xgemm16,
-        config.vulkan
-      );
-      if(result == VK_SUCCESS)
-        targets.push_back(&pipelines.xgemmBatchedFp32);
-      return result;
-    }
-  };
-
   template<>
   struct StopsOnReferenceImplFail<Xgemm16Tuner> {
     static bool value(const VulkanTuneParams&) { return true; }
   };
+
 
   template<int ConvSize, bool InputTransform, bool UseNHWC>
   struct ConvTuner {
@@ -9943,7 +9968,9 @@ namespace {
     static vector<VulkanTuneParams> candidates(
       const VulkanTuneParams& current,
       bool full,
-      const TuningContext& context
+      const TuningContext& context,
+      int productionHW,
+      int baseSpatialAlignment
     ) {
       vector<VulkanTuneParams> configs;
       const int cSize = VulkanTuner::getTransformerFFNInputChannelsForTuning(context.modelInfo);
@@ -9952,40 +9979,51 @@ namespace {
          context.cooperativeMatrixTuneShapes.empty())
         return configs;
 
-      // Match the reference model's precision and expose the CUTLASS-like
-      // 128x64 block / 64x32 per-subgroup reuse geometry, not just axis scaling.
+      vector<tuple<int, int, int, int>> tiles;
+      for(int m: (full ? vector<int>{64,128} : vector<int>{64}))
+        for(int n: {32,64})
+          for(int k: {32,64})
+            tiles.emplace_back(m, n, k, 2);
+      tiles.emplace_back(32, 16, 16, 1);
+
+      const int logicalHW = context.nnXLen * context.nnYLen;
       for(const auto& shape: context.cooperativeMatrixTuneShapes) {
         if(shape.accType != current.transformerHgemmNHWC.accType || shape.KSize % 4 != 0)
           continue;
-        for(int m: (full ? vector<int>{64,128} : vector<int>{64}))
-          for(int n: {32,64})
-            for(int k: {32,64})
-              for(int sm: {1,2})
-                for(int sn: {1,2})
-                  for(int stages: {1,2}) {
-                    VulkanTuneParams config = current;
-                    auto& q = config.transformerDualGemmSwiGLU;
-                    q.accType = shape.accType;
-                    q.MWARP = shape.MSize;
-                    q.NWARP = shape.NSize;
-                    q.KDIM = shape.KSize;
-                    q.subgroupSize = shape.subgroupSize;
-                    q.MWG = m;
-                    q.NWG = n;
-                    q.KWG = k;
-                    q.MWAVE = shape.MSize * sm;
-                    q.NWAVE = shape.NSize * sn;
-                    q.VWM = q.VWN = 1;
-                    q.SB = 1;
-                    q.STAGES = stages;
-                    if(!q.isValid() || cSize % k != 0 || ffnSize % n != 0 ||
-                       !isValidCooperativeMatrixTuneParams(context, q))
-                      continue;
-                    config.vulkan.shouldUseFP16Storage = true;
-                    config.vulkan.shouldUseFP16Compute = true;
-                    config.vulkan.shouldUseTransformerDualGemmSwiGLU = false;
-                    configs.push_back(config);
-                  }
+        for(const auto& [m, n, k, maxStages]: tiles) {
+          if(cSize % k != 0 || ffnSize % n != 0)
+            continue;
+          for(int sm: {1,2})
+            for(int sn: {1,2})
+              for(int stages = 1; stages <= maxStages; stages++) {
+                VulkanTuneParams config = current;
+                auto& q = config.transformerDualGemmSwiGLU;
+                q.accType = shape.accType;
+                q.MWARP = shape.MSize;
+                q.NWARP = shape.NSize;
+                q.KDIM = shape.KSize;
+                q.subgroupSize = shape.subgroupSize;
+                q.MWG = m;
+                q.NWG = n;
+                q.KWG = k;
+                q.MWAVE = shape.MSize * sm;
+                q.NWAVE = shape.NSize * sn;
+                q.VWM = q.VWN = 1;
+                q.SB = 1;
+                q.STAGES = stages;
+                if(!isValidCooperativeMatrixTuneParams(context, q))
+                  continue;
+                const int alignment = q.getRequiredSpatialAlignment();
+                if(productionHW % alignment != 0 ||
+                   (context.onlyMissing && vk_helper::roundUpToMultipleInt(
+                     logicalHW, std::lcm(baseSpatialAlignment, alignment)) != productionHW))
+                  continue;
+                config.vulkan.shouldUseFP16Storage = true;
+                config.vulkan.shouldUseFP16Compute = true;
+                config.vulkan.shouldUseTransformerDualGemmSwiGLU = false;
+                configs.push_back(config);
+              }
+        }
       }
       return configs;
     }
@@ -10145,7 +10183,7 @@ namespace {
     }
 
     vector<VulkanTuneParams> candidates = TransformerDualGemmSwiGLUTuner::candidates(
-      config, context.full, context
+      config, context.full, context, productionHW, baseSpatialAlignment
     );
     if(candidates.empty()) {
       if(context.logger != nullptr)
@@ -10183,13 +10221,6 @@ namespace {
     for(const VulkanTuneParams& candidateConfig: candidates) {
       candidateIndex++;
       const TransformerDualGemmSwiGLUTuneParams& params = candidateConfig.transformerDualGemmSwiGLU;
-      if((legacyNHWC && productionHW % params.getRequiredSpatialAlignment() != 0) ||
-         (context.onlyMissing && vk_helper::roundUpToMultipleInt(
-           context.nnXLen * context.nnYLen,
-           std::lcm(baseSpatialAlignment, params.getRequiredSpatialAlignment())) != productionHW)) {
-        logTuningProgressIfNeeded(context, candidateIndex, maxCandidates);
-        continue;
-      }
       vector<const Pipeline*> candidateTargets;
       result = TransformerDualGemmSwiGLUTuner::create(
         context, candidateConfig, candidatePipelines, candidateTargets
@@ -10333,6 +10364,7 @@ namespace {
         Global::strprintf("%.6g", conservativeLegacyCallsPerSecond) + " calls/s, error=" +
         Global::strprintf("%.6g", bestErrorProp) + ", required_ratio=" +
         Global::strprintf("%.2f", VulkanTuner::TRANSFORMER_DUAL_GEMM_MIN_THROUGHPUT_RATIO) +
+        ", candidates=" + to_string(maxCandidates) +
         ", selected=" + (useDualGemm ? "true" : "false")
       );
     }
@@ -10396,7 +10428,10 @@ namespace {
       completeXgemm();
     if(hasCases("xgemmDirect"))
       complete(XgemmDirectTuner());
-    if(hasCases("transformerXgemm") && !tuningComplete("transformerXgemm", context)) {
+    const auto commonCases = getScalarProjectionCases(context, config, [&](TransformerXgemmRole role) {
+      return config.getTransformerXgemmState(role) == TuningState::Inherited;
+    });
+    if(!commonCases.empty() && !tuningComplete("transformerXgemm", context)) {
       tuneTransformerXgemm(context, config);
       if(!tuningComplete("transformerXgemm", context))
         throw StringError("Vulkan tuning failed for required shader transformerXgemm");
@@ -10404,17 +10439,33 @@ namespace {
       if(checkpoint)
         checkpoint();
     }
-    if(config.vulkan.shouldUseCooperativeMatrix)
-      completeXgemm();
-    if(config.vulkan.shouldUseTransformerDualGemmSwiGLU &&
-       !tuningComplete("transformerDualGemmSwiGLU", context)) {
-      if(!tuneTransformerDualGemmSwiGLU(context, config) ||
-         !tuningComplete("transformerDualGemmSwiGLU", context))
-        throw StringError("Vulkan tuning failed for selected Transformer fused FFN");
+    for(size_t i = 0; i < TRANSFORMER_XGEMM_ROLE_COUNT; i++) {
+      const auto role = static_cast<TransformerXgemmRole>(i);
+      if(config.getTransformerXgemmState(role) != TuningState::Pending)
+        continue;
+      const string name = transformerXgemmTunerNames[i];
+      const auto cases = getScalarProjectionCases(context, config, [&](TransformerXgemmRole candidateRole) {
+        return candidateRole == role;
+      });
+      if(cases.empty())
+        continue;
+      TuningContext projection = context;
+      projection.full = false;
+      projection.transformerXgemmCases = &cases;
+      VulkanTuneParams candidate = config;
+      const auto stored = config.transformerXgemmRoleParams.find(role);
+      if(stored != config.transformerXgemmRoleParams.end())
+        candidate.transformerXgemm = stored->second;
+      tuneTransformerXgemm(projection, candidate, name);
+      if(!tuningComplete(name, context))
+        throw StringError("Vulkan tuning failed for required shader " + name);
+      config.transformerXgemmRoleParams[role] = candidate.transformerXgemm;
       changed = true;
       if(checkpoint)
         checkpoint();
     }
+    if(config.vulkan.shouldUseCooperativeMatrix)
+      completeXgemm();
     const auto completeCustom = [&](const string& name, auto tuneFunction) {
       if(tuningComplete(name, context))
         return;
@@ -10426,6 +10477,15 @@ namespace {
       }
     };
     completeCustom("transformerHgemmNHWC", tuneTransformerHgemmNHWC);
+    if(config.vulkan.shouldUseTransformerDualGemmSwiGLU &&
+       !tuningComplete("transformerDualGemmSwiGLU", context)) {
+      if(!tuneTransformerDualGemmSwiGLU(context, config) ||
+         !tuningComplete("transformerDualGemmSwiGLU", context))
+        throw StringError("Vulkan tuning failed for selected Transformer fused FFN");
+      changed = true;
+      if(checkpoint)
+        checkpoint();
+    }
     const auto plan = VulkanTuner::getNonGemmTuningPlan(context.modelInfo, config);
     if(context.modelInfo.maxConvChannels3x3 > 0) {
       if(usesGenericNHWC(config)) {
@@ -10547,7 +10607,8 @@ void VulkanTuner::tune(
   VulkanTimestampTimer timer(device);
   TuningContext context{
     device, batchSize, nnXLen, nnYLen, modelInfo, full,
-    getCooperativeMatrixTuneShapes(device), logger, &timer, printOnlyOnImprovement
+    hardwareParams.canUseCooperativeMatrix ? getCooperativeMatrixTuneShapes(device) : vector<CooperativeMatrixTuneShape>(),
+    logger, &timer, printOnlyOnImprovement
   };
   logTuningSharedMemoryLimit(context);
   VulkanDummyThread dummyThread(device, logger);
@@ -10823,7 +10884,7 @@ void VulkanTuner::testTuningCache() {
   testAssert(directCases.size() == 1 && directCases[0].kind == GemmTuneCase::Kind::Spatial &&
     directCases[0].outChannels == 96 && directCases[0].weight == 3.0);
   initializeTuningRecords(config.tuningRecords);
-  testAssert(config.tuningRecords.size() == tuningNames().size());
+  testAssert(config.tuningRecords.size() == tuningNames().size() + transformerXgemmTunerNames.size());
   TuningContext context{nullptr, 4, 19, 19, model, false, {}, nullptr, nullptr, true};
   context.selectedGemmConfig = &config;
   context.tuningRecords = &config.tuningRecords;
@@ -10856,7 +10917,7 @@ void VulkanTuner::testTuningCache() {
   const auto checkpoint = [&]() noexcept { checkpoints++; };
   testAssert(!completeRequiredTuners(context, config, checkpoint));
   testAssert(checkpoints == 0 && config == savedConfig);
-  config.tuningRecords["xgemm"].completed = false;
+  config.tuningRecords["xgemm"].completed = TuningState::Pending;
   testAssert(!tuningComplete("xgemm", context));
   recordTuning("xgemm", context);
 
@@ -10901,13 +10962,20 @@ void VulkanTuner::testTuningCache() {
     recordTuning(name, transformerContext);
   testAssert(!completeRequiredTuners(transformerContext, transformerConfig, checkpoint));
   testAssert(checkpoints == 0 && !mode.shouldUseCooperativeMatrix && !mode.shouldUseNHWC);
-  testAssert(!transformerConfig.tuningRecords["xgemm"].completed);
-  testAssert(!transformerConfig.tuningRecords["xgemm16"].completed);
+  testAssert(transformerConfig.tuningRecords["xgemm"].completed == TuningState::Pending);
+  testAssert(transformerConfig.tuningRecords["xgemm16"].completed == TuningState::Pending);
 
   Rand rand;
   const string filename = "vulkan-tuning-cache-test-" + Global::uint64ToHexString(rand.nextUInt64()) + ".txt";
   const auto fileGuard = makeScopeGuard([&]() { FileUtils::tryRemoveFile(filename); });
   config.transformerXgemm.WGD = 16;
+  config.xgemm.SA = 0;
+  config.xgemm16.SB = 0;
+  testAssert(config.xgemm.sharedMemoryBytes(false) == config.xgemm.KWG * config.xgemm.NWG * sizeof(float));
+  testAssert(config.xgemm16.sharedMemoryBytes(true) == config.xgemm16.KWG * config.xgemm16.MWG * sizeof(half_t));
+  testAssert(!config.xgemm.isSimple() && !config.xgemm16.isSimple());
+  const auto winogradReference = XgemmTuner::openCLReferenceParams();
+  testAssert(winogradReference.SA == 0 && winogradReference.SB == 0 && winogradReference.sharedMemoryBytes(false) == 0);
   VulkanTuneParams::save(filename, config);
   testAssert(FileUtils::readFile(filename).find(".conditions=") == string::npos);
   VulkanTuneParams loaded = VulkanTuneParams::load(filename);
@@ -10915,9 +10983,15 @@ void VulkanTuner::testTuningCache() {
   VulkanTuneParams separate = config;
   separate.transformerXgemm.WGD *= 2;
   testAssert(separate != config);
+  separate = config;
+  separate.xgemm.SA = 1;
+  testAssert(separate != config);
+  separate = config;
+  separate.xgemm16.SB = 2;
+  testAssert(!separate.xgemm16.isValid());
   testAssert(loaded.tuningRecords.size() == config.tuningRecords.size());
-  testAssert(loaded.tuningRecords.at("xgemm").completed);
-  testAssert(!loaded.tuningRecords.at("xgemm16").completed);
+  testAssert(loaded.tuningRecords.at("xgemm").completed == TuningState::Complete);
+  testAssert(loaded.tuningRecords.at("xgemm16").completed == TuningState::Pending);
   string legacy;
   for(const string& line: FileUtils::readFileLines(filename, '\n'))
     if(line.compare(0, 7, "tuning.") != 0)
@@ -10932,23 +11006,59 @@ void VulkanTuner::testTuningCache() {
   writeCache(legacy);
   loaded = VulkanTuneParams::load(filename);
   testAssert(loaded == config && loaded.tuningRecords.empty());
+  {
+    using Role = TransformerXgemmRole;
+    const string pending = "tuning.transformerXgemmQKV.completed=0\n";
+    writeCache(legacy + "tuning.transformerXgemmQKV.completed=2\n");
+    testAssert(VulkanTuneParams::load(filename).getTransformerXgemmState(Role::QKV) == TuningState::Inherited);
+
+    writeCache(legacy + pending);
+    auto roleConfig = VulkanTuneParams::load(filename);
+    testAssert(roleConfig.getTransformerXgemmState(Role::QKV) == TuningState::Pending);
+    testAssert(roleConfig.getTransformerXgemmState(Role::FFNInput) == TuningState::Inherited);
+    testAssert(roleConfig.transformerXgemmRoleParams.empty());
+
+    auto& qkv = roleConfig.transformerXgemmRoleParams[Role::QKV];
+    qkv = config.transformerXgemm;
+    qkv.WGD = 32;
+    roleConfig.tuningRecords.at("transformerXgemmQKV").completed = TuningState::Complete;
+    VulkanTuneParams::save(filename, roleConfig);
+    const auto saved = VulkanTuneParams::load(filename);
+    testAssert(saved == roleConfig && saved.getTransformerXgemmState(Role::QKV) == TuningState::Complete);
+
+    string oldFormat = FileUtils::readFile(filename);
+    oldFormat.replace(0, VERSION_LINE.size(), "VERSION=38");
+    writeCache(oldFormat + "transformerXgemmQKV.profile=0\ntransformerXgemmAttentionOutput.profile=0\n"
+      "tuning.transformerXgemmFFNInput.completed=0\n");
+    bool needsRewrite = false;
+    const auto migrated = VulkanTuneParams::load(filename, &needsRewrite);
+    testAssert(needsRewrite);
+    testAssert(migrated.getTransformerXgemmState(Role::QKV) == TuningState::Complete);
+    testAssert(migrated.getTransformerXgemmState(Role::AttentionOutput) == TuningState::Complete);
+    testAssert(migrated.getTransformerXgemmState(Role::FFNInput) == TuningState::Inherited);
+    testAssert(migrated.transformerXgemmRoleParams.at(Role::AttentionOutput).WGD == 32);
+  }
   string oldProfile;
   for(const string& line: Global::split(legacy, '\n'))
-    if(line.compare(0, 17, "transformerXgemm.") != 0)
+    if(line.compare(0, 17, "transformerXgemm.") != 0 &&
+       line.compare(0, 9, "xgemm.SA=") != 0 && line.compare(0, 9, "xgemm.SB=") != 0 &&
+       line.compare(0, 11, "xgemm16.SA=") != 0 && line.compare(0, 11, "xgemm16.SB=") != 0)
       oldProfile += line + "\n";
   writeCache(oldProfile + "tuning.xgemmDirect.completed=1\n");
   loaded = VulkanTuneParams::load(filename);
   VulkanTuneParams oldExpected = config;
   oldExpected.transformerXgemm = config.xgemmDirect;
-  testAssert(loaded == oldExpected && loaded.tuningRecords.at("xgemmDirect").completed);
+  oldExpected.xgemm.SA = 1;
+  oldExpected.xgemm16.SB = 1;
+  testAssert(loaded == oldExpected && loaded.tuningRecords.at("xgemmDirect").completed == TuningState::Complete);
   testAssert(loaded.tuningRecords.find("transformerXgemm") == loaded.tuningRecords.end());
   writeCache(legacy + "tuning.xgemm.completed=1\ntuning.xgemm.conditions=obsolete\n"
     "tuning.xgemm16.completed=0\ntuning.xgemm16.conditions=obsolete\n"
     "tuning.orphan.conditions=ignored\n");
   loaded = VulkanTuneParams::load(filename);
   testAssert(loaded.tuningRecords.size() == 2);
-  testAssert(loaded.tuningRecords.at("xgemm").completed);
-  testAssert(!loaded.tuningRecords.at("xgemm16").completed);
+  testAssert(loaded.tuningRecords.at("xgemm").completed == TuningState::Complete);
+  testAssert(loaded.tuningRecords.at("xgemm16").completed == TuningState::Pending);
   VulkanTuneParams::save(filename, loaded);
   testAssert(FileUtils::readFile(filename).find(".conditions=") == string::npos);
   for(const char* record: {
@@ -11068,8 +11178,9 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
 
   VulkanTuneParams params;
   bool cacheLoaded = false;
+  bool cacheNeedsRewrite = false;
   try {
-    params = VulkanTuneParams::load(filename);
+    params = VulkanTuneParams::load(filename, &cacheNeedsRewrite);
     VulkanTuneParams& loaded = params;
     if(device != nullptr) {
       const VulkanParams available = VulkanTuner::getHardwareParams(device->info);
@@ -11127,7 +11238,8 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
   VulkanTimestampTimer timer(device);
   TuningContext context{
     device, DEFAULT_BATCH_SIZE, nnXLen, nnYLen, modelInfo, false,
-    getCooperativeMatrixTuneShapes(device), logger, &timer, true
+    params.vulkan.canUseCooperativeMatrix ? getCooperativeMatrixTuneShapes(device) : vector<CooperativeMatrixTuneShape>(),
+    logger, &timer, true
   };
   if(cacheLoaded)
     logTuningSharedMemoryLimit(context);
@@ -11141,7 +11253,7 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
   const bool completed = completeRequiredTuners(context, params, save);
   requireTuningDevice(context, "required tuning");
   params.tuningRecords = records;
-  if(!cacheLoaded || completed || records.size() != originalRecordCount)
+  if(!cacheLoaded || cacheNeedsRewrite || completed || records.size() != originalRecordCount)
     save();
   if(!cacheLoaded || completed) {
     if(didAutoTune != nullptr)

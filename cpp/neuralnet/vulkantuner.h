@@ -93,6 +93,7 @@ namespace VulkanTuner {
       int outChannels;
       bool packedOutput;
       bool fusedFFNInput = false;
+      vk_shader::tune::TransformerXgemmRole role = vk_shader::tune::TransformerXgemmRole::Common;
     };
     std::vector<TransformerProjection> transformerProjections;
     std::vector<GemmTuneCase> gemmLayers;

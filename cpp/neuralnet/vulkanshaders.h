@@ -209,6 +209,9 @@ extern "C" {
   DECLARE_XGEMM_VARIANT(base##_##mp##4_##np##2_p32s32) \
   DECLARE_XGEMM_VARIANT(base##_##mp##4_##np##4_p32s32)
 
+  DECLARE_XGEMM_WIDTH_VARIANTS(xgemm_batched_sa0_sb0, vwm, vwn)
+  DECLARE_XGEMM_WIDTH_VARIANTS(xgemm_batched_sa0_sb1, vwm, vwn)
+  DECLARE_XGEMM_WIDTH_VARIANTS(xgemm_batched_sa1_sb0, vwm, vwn)
   DECLARE_XGEMM_WIDTH_VARIANTS(xgemm_batched, vwm, vwn)
   DECLARE_XGEMM_DIRECT_WIDTH_VARIANTS(xgemm_direct_batched_tt, vwmd, vwnd)
   DECLARE_XGEMM_WIDTH_VARIANTS(xgemm_strided_batched_nn, vwmd, vwnd)
@@ -1534,9 +1537,12 @@ struct LocalDimHash {
       uint32_t NDIMB=8;
       uint32_t VWM=4;
       uint32_t VWN=4;
+      uint32_t SA=1;
+      uint32_t SB=1;
 
       bool isValid() const;
       bool isSimple() const;
+      uint64_t sharedMemoryBytes(bool useFP16Storage) const;
     };
 
     struct XgemmDirectTuneParams {
@@ -1737,6 +1743,10 @@ struct LocalDimHash {
     // All non-GEMM specialization parameters are stored once for the final
     // selected precision. xgemm and xgemm16 remain independent because the
     // batched-GEMM pipeline selects between them at runtime.
+    enum class TransformerXgemmRole { QKV, AttentionOutput, FFNInput, FFNOutput, Common };
+    constexpr size_t TRANSFORMER_XGEMM_ROLE_COUNT = static_cast<size_t>(TransformerXgemmRole::Common);
+    enum class TuningState : uint8_t { Pending = 0, Complete = 1, Inherited = 2 };
+
     struct VulkanTuningProfile {
       AddChannelBiasesNCHWTuneParams addChannelBiases;
       AddPointWiseTuneParams pointwise;
@@ -1752,6 +1762,7 @@ struct LocalDimHash {
       XgemmTuneParams xgemm16;
       XgemmDirectTuneParams xgemmDirect;
       XgemmDirectTuneParams transformerXgemm;
+      std::map<TransformerXgemmRole, XgemmDirectTuneParams> transformerXgemmRoleParams;
       TransformerTuneParams transformer;
       TransformerCooperativeMatrixTuneParams transformerCooperativeMatrixNCHW;
       TransformerCooperativeMatrixTuneParams transformerCooperativeMatrixNHWC;
@@ -1825,7 +1836,7 @@ struct LocalDimHash {
 
     struct VulkanTuneParams : VulkanTuningProfile {
       struct TuningRecord {
-        bool completed = false;
+        TuningState completed = TuningState::Pending;
       };
 
       VulkanParams vulkan;
@@ -1835,11 +1846,12 @@ struct LocalDimHash {
       VulkanTuneParams& operator=(const VulkanTuneParams& other) = default;
 
       bool isValid() const;
+      TuningState getTransformerXgemmState(TransformerXgemmRole role) const;
       bool operator==(const VulkanTuneParams& other) const;
       bool operator!=(const VulkanTuneParams& other) const { return !(*this == other); }
 
       static void save(const std::string& filename, const VulkanTuneParams& config);
-      static VulkanTuneParams load(const std::string& filename);
+      static VulkanTuneParams load(const std::string& filename, bool* needsRewrite = nullptr);
     };
 
   }
@@ -1967,7 +1979,7 @@ struct LocalDimHash {
     VkShaderModule shaderModule_winograd_output_transform_p16s16 = VK_NULL_HANDLE;
     VkShaderModule shaderModule_winograd_output_transform_p32s16 = VK_NULL_HANDLE;
     // Width-specific source variants; direct-batched-TT contains p32s32 only.
-    VkShaderModule shaderModule_xgemm_batched_variants[27] = {};
+    VkShaderModule shaderModule_xgemm_batched_variants[4][27] = {};
     VkShaderModule shaderModule_xgemm_direct_batched_tt_variants[9] = {};
     VkShaderModule shaderModule_xgemm_strided_batched_nn_variants[27] = {};
     VkShaderModule shaderModule_transformer_xgemm_variants[27] = {};
@@ -2024,6 +2036,7 @@ struct LocalDimHash {
     // Pipeline stridedBatchedMatmulFp32;
     Pipeline xgemmStridedBatchedFp32;
     Pipeline transformerXgemm;
+    std::map<tune::TransformerXgemmRole, Pipeline> transformerXgemmRolePipelines;
 
     // Batch Normalization pipelines
     // note that prediction phase does not need batch normalization operation separately
