@@ -99,7 +99,13 @@ struct ComputeHandleInternal {
   VkQueue queue;
   VkCommandPool commandPool = VK_NULL_HANDLE;
   VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-  VkCommandBuffer evaluationCommandBuffer = VK_NULL_HANDLE;
+  struct RecordedEvaluation {
+    VkCommandBuffer commandBuffer;
+    VkDescriptorPool descriptorPool;
+  };
+  std::unordered_map<int, RecordedEvaluation> recordedEvaluations;
+  VkCommandBuffer uncachedEvaluationCommandBuffer = VK_NULL_HANDLE;
+  VkDescriptorPool recordingDescriptorPool = VK_NULL_HANDLE;
 
   int nnXLen;
   int nnYLen;
@@ -285,7 +291,7 @@ struct ComputeHandleInternal {
   );
 
   int getXGemmMPaddingMult() const {
-    if(usingFP16Compute && tuneParams.vulkan.shouldUseCooperativeMatrix)
+    if(usingFP16Storage && tuneParams.vulkan.shouldUseCooperativeMatrix)
       return tuneParams.hgemmCooperativeMatrix.MWG;
     if(usingFP16Compute)
       return tuneParams.xgemm16.MWG;
@@ -293,7 +299,7 @@ struct ComputeHandleInternal {
   }
 
   int getXGemmNPaddingMult() const {
-    if(usingFP16Compute && tuneParams.vulkan.shouldUseCooperativeMatrix)
+    if(usingFP16Storage && tuneParams.vulkan.shouldUseCooperativeMatrix)
       return tuneParams.hgemmCooperativeMatrix.NWG;
     if(usingFP16Compute)
       return tuneParams.xgemm16.NWG;
@@ -301,7 +307,7 @@ struct ComputeHandleInternal {
   }
 
   int getXGemmKPaddingMult() const {
-    if(usingFP16Compute && tuneParams.vulkan.shouldUseCooperativeMatrix)
+    if(usingFP16Storage && tuneParams.vulkan.shouldUseCooperativeMatrix)
       return tuneParams.hgemmCooperativeMatrix.KWG;
     if(usingFP16Compute)
       return tuneParams.xgemm16.KWG;

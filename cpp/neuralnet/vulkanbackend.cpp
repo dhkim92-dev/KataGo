@@ -34,6 +34,10 @@ using namespace vk_shader::tune;
 struct ComputeContext;
 using namespace vk_shader::push;
 
+static VkDescriptorPool createEvaluationDescriptorPool(const VulkanDevice* device, VkResult* result) {
+  return vk_helper::createDescriptorPool(device, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384}}, 4096, result);
+}
+
 static int checkedTotalElts(int64_t a, int64_t b, int64_t c, const char* whatKernel) {
   int64_t total = a * b * c;
   if(total >= (int64_t)2147483647)
@@ -465,46 +469,9 @@ struct ComputeContext {
             tuneParams.vulkan.shouldUseFP16Compute = supportsFP16Compute;
             tuneParams.vulkan.shouldUseCooperativeMatrix = hardwareParams.canUseCooperativeMatrix;
           }
-          // Pipeline creation must use the same effective precision as the
-          // buffers created by ComputeHandleInternal.  The tuning file stores
-          // the Auto-mode decision, but useFP16=true/false overrides that
-          // decision for this process.
-          const bool useFP16Storage =
-            usingFP16Mode == enabled_t::True
-              ? supportsFP16Storage && supportsFP16Compute
-              : usingFP16Mode == enabled_t::Auto
-                ? tuneParams.vulkan.canUseFP16Storage &&
-                  tuneParams.vulkan.canUseFP16Compute &&
-                  tuneParams.vulkan.shouldUseFP16Storage
-                : false;
-          const bool useFP16Compute =
-            usingFP16Mode == enabled_t::True
-              ? supportsFP16Compute
-              : usingFP16Mode == enabled_t::Auto
-                ? tuneParams.vulkan.canUseFP16Compute &&
-                  tuneParams.vulkan.shouldUseFP16Compute
-                : false;
-          tuneParams.vulkan.shouldUseFP16Storage = useFP16Storage;
-          tuneParams.vulkan.shouldUseFP16Compute = useFP16Compute;
-          if(!useFP16Storage || !useFP16Compute)
-            tuneParams.vulkan.shouldUseTransformerDualGemmSwiGLU = false;
-
-          if(usingNHWCMode == enabled_t::True)
-            tuneParams.vulkan.shouldUseNHWC = true;
-          const bool useCooperativeMatrixMode =
-            tuneParams.vulkan.shouldUseCooperativeMatrix &&
-            tuneParams.vulkan.canUseCooperativeMatrix &&
-            tuneParams.vulkan.canUseFP16Storage &&
-            tuneParams.vulkan.canUseFP16Compute &&
-            tuneParams.vulkan.shouldUseFP16Storage &&
-            tuneParams.vulkan.shouldUseFP16Compute;
-          tuneParams.vulkan.shouldUseCooperativeMatrix = useCooperativeMatrixMode;
-          if(modelInfo != nullptr)
-            tuneParams.vulkan.shouldUseNHWC = tuneParams.vulkan.shouldUseNHWC &&
-              modelInfo->transformerHeadDim > 0 && modelInfo->transformerVHeadDim > 0 &&
-              useCooperativeMatrixMode;
-          if(!useCooperativeMatrixMode) {
-            tuneParams.vulkan.shouldUseTransformerDualGemmSwiGLU = false;
+          if(modelInfo == nullptr) {
+            // Synthetic layer tests supply the layout and precision directly.
+            tuneParams.vulkan.shouldUseNHWC = useNHWCMode_ == enabled_t::True;
           }
           pipelines = new vk_shader::ComputePipelines(vulkanDevice->device, vulkanDevice->info, logger);
           VkResult result = pipelines->createPipelines(
@@ -1097,13 +1064,12 @@ struct ConvLayer {
 
     if((convXSize == 3 && convYSize == 3) || (convXSize == 5 && convYSize == 5)) {
       usingHgemmCooperativeMatrixNCHWWinograd =
-        handle_->usingFP16Storage &&
+        !usingNHWC && handle_->usingFP16Storage &&
         handle_->tuneParams.vulkan.canUseCooperativeMatrix &&
         handle_->tuneParams.vulkan.shouldUseCooperativeMatrix &&
         handle_->tuneParams.vulkan.canUseFP16Storage &&
         handle_->tuneParams.vulkan.canUseFP16Compute &&
         handle_->tuneParams.vulkan.shouldUseFP16Storage &&
-        handle_->tuneParams.vulkan.shouldUseFP16Compute &&
         handle_->tuneParams.hgemmCooperativeMatrix.isValid() &&
         handle_->pipelines->hgemmCooperativeMatrix.pipeline != VK_NULL_HANDLE;
     }
@@ -1126,7 +1092,6 @@ struct ConvLayer {
         handle_->usingFP16Storage &&
         handle_->tuneParams.vulkan.canUseCooperativeMatrix &&
         handle_->tuneParams.vulkan.shouldUseFP16Storage &&
-        handle_->tuneParams.vulkan.shouldUseFP16Compute &&
         handle_->tuneParams.vulkan.shouldUseCooperativeMatrix &&
         handle_->tuneParams.vulkan.shouldUseHgemmCooperativeMatrixNCHW &&
         hgemmParams.isValid() &&
@@ -5211,7 +5176,8 @@ ComputeContext* NeuralNet::createComputeContext(
   }
 
   enabled_t useFP16 = useFP16Mode;
-  enabled_t useNHWC = enabled_t::False;
+  const enabled_t useNHWC = cfg.contains("vulkanUseNHWC")
+    ? cfg.getEnabled("vulkanUseNHWC") : enabled_t::Auto;
 
   return new ComputeContext(
     nnXLen,
@@ -5599,11 +5565,9 @@ ComputeHandleInternal::ComputeHandleInternal(
   VkResult poolResult;
   commandPool = vk_helper::createCommandPool(vulkanDevice, &poolResult);
   CHECK_VK_MSG("Create handle command pool", poolResult);
-  descriptorPool = vk_helper::createDescriptorPool(
-    vulkanDevice, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384}}, 4096, &poolResult
-  );
+  descriptorPool = createEvaluationDescriptorPool(vulkanDevice, &poolResult);
   CHECK_VK_MSG("Create handle descriptor pool", poolResult);
-  evaluationCommandBuffer = vk_helper::allocateCommandBuffer(vulkanDevice, &poolResult, commandPool);
+  uncachedEvaluationCommandBuffer = vk_helper::allocateCommandBuffer(vulkanDevice, &poolResult, commandPool);
   CHECK_VK_MSG("Allocate handle evaluation command buffer", poolResult);
 };
 
@@ -5618,10 +5582,12 @@ ComputeHandleInternal::~ComputeHandleInternal() {
       vk_helper::releaseVulkanBuffer(vulkanDevice, info.buffer);
   }
 #endif
-  if(descriptorPool != VK_NULL_HANDLE)
-    vkDestroyDescriptorPool(device, descriptorPool, nullptr);
   if(commandPool != VK_NULL_HANDLE)
     vkDestroyCommandPool(device, commandPool, nullptr);
+  for(const auto& entry: recordedEvaluations)
+    vkDestroyDescriptorPool(device, entry.second.descriptorPool, nullptr);
+  if(descriptorPool != VK_NULL_HANDLE)
+    vkDestroyDescriptorPool(device, descriptorPool, nullptr);
 }
 
 void NeuralNet::globalInitialize() {
@@ -6137,11 +6103,7 @@ void NeuralNet::getOutput(
       paddedOwnershipElts * (useFP16Storage ? sizeof(half_t) : sizeof(float))
     );
 
-    const auto submitAndWait = [&](VkCommandBuffer commandBuffer, bool finishRecording = true) {
-      if(finishRecording) {
-        res = vk_helper::endCommandBuffer(commandBuffer);
-        CHECK_VK_MSG("End model evaluation command buffer", res);
-      }
+    const auto submitAndWait = [&](VkCommandBuffer commandBuffer) {
       res = vkResetFences(handle->vulkanDevice->device, 1, &computeHandle->model->fence);
       CHECK_VK_MSG("Reset model evaluation fence", res);
       res = vk_helper::submitCommandBuffers(handle->vulkanDevice, {commandBuffer}, computeHandle->model->fence);
@@ -6152,126 +6114,164 @@ void NeuralNet::getOutput(
       CHECK_VK_MSG("Wait for model evaluation fence", res);
     };
 
-    VkCommandBuffer evaluationCB = handle->evaluationCommandBuffer;
-    res = vk_helper::beginCommandBuffer(evaluationCB);
-    CHECK_VK_MSG("Begin model evaluation command buffer", res);
-  #ifdef VK_BENCHMARK
-    if(handle->benchmarkEnabled)
-      vkCmdResetQueryPool(evaluationCB, handle->queryPool, 0, 4096);
-  #endif
-    VulkanBuffer* uploadedInput = buffers->inputNCHW != nullptr ? buffers->inputNCHW : buffers->input;
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->uploadBuffer, uploadedInput,
-      buffers->inputUploadOffset, 0, spatialInputBytes
-    );
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->uploadBuffer, buffers->inputGlobal,
-      buffers->inputGlobalUploadOffset, 0, inputGlobalBytes
-    );
-    if(numMetaFeatures > 0) {
-      vk_helper::recordBufferCopy(
-        evaluationCB, buffers->uploadBuffer, buffers->inputMeta,
-        buffers->inputMetaUploadOffset, 0, inputMetaBytes
-      );
+    const char* verificationDirectory = std::getenv("KATAGO_VULKAN_VERIFY_FORWARD");
+    // Diagnostics collect per-call state while the forward pass is recorded.
+    bool cacheEvaluation = verificationDirectory == nullptr;
+#ifdef VK_DUMP_BUFFER
+    cacheEvaluation = false;
+#endif
+#ifdef VK_BENCHMARK
+    cacheEvaluation = cacheEvaluation && !handle->benchmarkEnabled;
+#endif
+    VkCommandBuffer evaluationCB = handle->uncachedEvaluationCommandBuffer;
+    VulkanBuffer* verificationReadback = nullptr;
+    const auto recorded = handle->recordedEvaluations.find(batchSize);
+    if(cacheEvaluation && recorded != handle->recordedEvaluations.end()) {
+      evaluationCB = recorded->second.commandBuffer;
     }
-    for(VulkanBuffer* inputBuffer: {uploadedInput, buffers->inputGlobal, buffers->inputMeta}) {
-      if(inputBuffer != nullptr) {
-        vk_helper::barrierCommandBufferForBuffer(
-          evaluationCB, inputBuffer,
-          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT
+    else {
+      VkDescriptorPool batchDescriptorPool = VK_NULL_HANDLE;
+      Global::CustomScopeGuard discardIncompleteRecording([&]() {
+        handle->recordingDescriptorPool = VK_NULL_HANDLE;
+        if(batchDescriptorPool != VK_NULL_HANDLE) {
+          if(evaluationCB != VK_NULL_HANDLE)
+            vkFreeCommandBuffers(handle->device, handle->commandPool, 1, &evaluationCB);
+          vkDestroyDescriptorPool(handle->device, batchDescriptorPool, nullptr);
+        }
+      });
+      if(cacheEvaluation) {
+        batchDescriptorPool = createEvaluationDescriptorPool(handle->vulkanDevice, &res);
+        CHECK_VK_MSG("Create descriptor pool for cached evaluation", res);
+        evaluationCB = vk_helper::allocateCommandBuffer(handle->vulkanDevice, &res, handle->commandPool);
+        CHECK_VK_MSG("Allocate command buffer for cached evaluation", res);
+        handle->recordingDescriptorPool = batchDescriptorPool;
+      }
+      res = vk_helper::beginCommandBuffer(evaluationCB);
+      CHECK_VK_MSG("Begin model evaluation command buffer", res);
+  #ifdef VK_BENCHMARK
+      if(handle->benchmarkEnabled)
+        vkCmdResetQueryPool(evaluationCB, handle->queryPool, 0, 4096);
+  #endif
+      VulkanBuffer* uploadedInput = buffers->inputNCHW != nullptr ? buffers->inputNCHW : buffers->input;
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->uploadBuffer, uploadedInput,
+        buffers->inputUploadOffset, 0, spatialInputBytes
+      );
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->uploadBuffer, buffers->inputGlobal,
+        buffers->inputGlobalUploadOffset, 0, inputGlobalBytes
+      );
+      if(numMetaFeatures > 0) {
+        vk_helper::recordBufferCopy(
+          evaluationCB, buffers->uploadBuffer, buffers->inputMeta,
+          buffers->inputMetaUploadOffset, 0, inputMetaBytes
         );
       }
-    }
+      for(VulkanBuffer* inputBuffer: {uploadedInput, buffers->inputGlobal, buffers->inputMeta}) {
+        if(inputBuffer != nullptr) {
+          vk_helper::barrierCommandBufferForBuffer(
+            evaluationCB, inputBuffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT
+          );
+        }
+      }
 
-    if(buffers->inputNCHW != nullptr) {
-      vkcompute::convertNCHWToNHWC(
-        handle, handle->vulkanDevice, &handle->pipelines->nchwToNhwc, evaluationCB,
-        buffers->getNchwToNhwcDescriptorSet(), buffers->inputNCHW, buffers->input,
-        batchSize, numSpatialFeatures, paddedNNXYLen, paddedNNXYLen, nnXYLen, &res
+      if(buffers->inputNCHW != nullptr) {
+        vkcompute::convertNCHWToNHWC(
+          handle, handle->vulkanDevice, &handle->pipelines->nchwToNhwc, evaluationCB,
+          buffers->getNchwToNhwcDescriptorSet(), buffers->inputNCHW, buffers->input,
+          batchSize, numSpatialFeatures, paddedNNXYLen, paddedNNXYLen, nnXYLen, &res
+        );
+        CHECK_VK_MSG("Convert model input from NCHW to NHWC", res);
+      }
+
+      computeHandle->model->forward(
+        evaluationCB,
+        batchSize,
+        computeHandle->scratch.get(),
+        buffers->input,
+        buffers->inputGlobal,
+        buffers->inputMeta,
+        buffers->mask,
+        buffers->maskSum,
+        buffers->trunk,
+        buffers->policyPass,
+        buffers->policy,
+        buffers->value,
+        buffers->scoreValue,
+        buffers->ownership,
+        buffers->convWorkspace,
+        buffers->convWorkspace2
       );
-      CHECK_VK_MSG("Convert model input from NCHW to NHWC", res);
-    }
 
-    computeHandle->model->forward(
-      evaluationCB,
-      batchSize,
-      computeHandle->scratch.get(),
-      buffers->input,
-      buffers->inputGlobal,
-      buffers->inputMeta,
-      buffers->mask,
-      buffers->maskSum,
-      buffers->trunk,
-      buffers->policyPass,
-      buffers->policy,
-      buffers->value,
-      buffers->scoreValue,
-      buffers->ownership,
-      buffers->convWorkspace,
-      buffers->convWorkspace2
-    );
-
-    const char* verificationDirectory = std::getenv("KATAGO_VULKAN_VERIFY_FORWARD");
-    VulkanBuffer* verificationReadback = nullptr;
-    if(verificationDirectory != nullptr) {
-      verificationReadback = vk_helper::createReadbackBuffer(
-        handle->vulkanDevice, buffers->uploadBuffer->requestedSize, &res
-      );
-      CHECK_VK_MSG("Allocate input verification readback", res);
-      const auto recordInputVerification = [&](VulkanBuffer* input, VkDeviceSize offset, VkDeviceSize bytes) {
+      if(verificationDirectory != nullptr) {
+        verificationReadback = vk_helper::createReadbackBuffer(
+          handle->vulkanDevice, buffers->uploadBuffer->requestedSize, &res
+        );
+        CHECK_VK_MSG("Allocate input verification readback", res);
+        const auto recordInputVerification = [&](VulkanBuffer* input, VkDeviceSize offset, VkDeviceSize bytes) {
+          vk_helper::barrierCommandBufferForBuffer(
+            evaluationCB, input,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT
+          );
+          vk_helper::recordBufferCopy(evaluationCB, input, verificationReadback, 0, offset, bytes);
+        };
+        recordInputVerification(uploadedInput, buffers->inputUploadOffset, spatialInputBytes);
+        recordInputVerification(buffers->inputGlobal, buffers->inputGlobalUploadOffset, inputGlobalBytes);
+        if(numMetaFeatures > 0)
+          recordInputVerification(buffers->inputMeta, buffers->inputMetaUploadOffset, inputMetaBytes);
         vk_helper::barrierCommandBufferForBuffer(
-          evaluationCB, input,
-          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+          evaluationCB, verificationReadback,
+          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT
+        );
+      }
+
+      for(VulkanBuffer* outputBuffer: {
+        buffers->policyPass, buffers->policy, buffers->value, buffers->scoreValue, buffers->ownership
+      }) {
+        vk_helper::barrierCommandBufferForBuffer(
+          evaluationCB, outputBuffer,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT
         );
-        vk_helper::recordBufferCopy(evaluationCB, input, verificationReadback, 0, offset, bytes);
-      };
-      recordInputVerification(uploadedInput, buffers->inputUploadOffset, spatialInputBytes);
-      recordInputVerification(buffers->inputGlobal, buffers->inputGlobalUploadOffset, inputGlobalBytes);
-      if(numMetaFeatures > 0)
-        recordInputVerification(buffers->inputMeta, buffers->inputMetaUploadOffset, inputMetaBytes);
+      }
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->policyPass, buffers->readbackBuffer,
+        0, buffers->policyPassReadbackOffset, policyPassBytes
+      );
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->policy, buffers->readbackBuffer,
+        0, buffers->policyReadbackOffset, policyBytes
+      );
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->value, buffers->readbackBuffer,
+        0, buffers->valueReadbackOffset, valueBytes
+      );
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->scoreValue, buffers->readbackBuffer,
+        0, buffers->scoreValueReadbackOffset, scoreValueBytes
+      );
+      vk_helper::recordBufferCopy(
+        evaluationCB, buffers->ownership, buffers->readbackBuffer,
+        0, buffers->ownershipReadbackOffset, ownershipBytes
+      );
       vk_helper::barrierCommandBufferForBuffer(
-        evaluationCB, verificationReadback,
+        evaluationCB, buffers->readbackBuffer,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT
       );
+      res = vk_helper::endCommandBuffer(evaluationCB);
+      CHECK_VK_MSG("End model evaluation command buffer", res);
+      if(cacheEvaluation) {
+        handle->recordedEvaluations.emplace(
+          batchSize, ComputeHandleInternal::RecordedEvaluation{evaluationCB, batchDescriptorPool}
+        );
+        batchDescriptorPool = VK_NULL_HANDLE;
+      }
     }
-
-    for(VulkanBuffer* outputBuffer: {
-      buffers->policyPass, buffers->policy, buffers->value, buffers->scoreValue, buffers->ownership
-    }) {
-      vk_helper::barrierCommandBufferForBuffer(
-        evaluationCB, outputBuffer,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT
-      );
-    }
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->policyPass, buffers->readbackBuffer,
-      0, buffers->policyPassReadbackOffset, policyPassBytes
-    );
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->policy, buffers->readbackBuffer,
-      0, buffers->policyReadbackOffset, policyBytes
-    );
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->value, buffers->readbackBuffer,
-      0, buffers->valueReadbackOffset, valueBytes
-    );
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->scoreValue, buffers->readbackBuffer,
-      0, buffers->scoreValueReadbackOffset, scoreValueBytes
-    );
-    vk_helper::recordBufferCopy(
-      evaluationCB, buffers->ownership, buffers->readbackBuffer,
-      0, buffers->ownershipReadbackOffset, ownershipBytes
-    );
-    vk_helper::barrierCommandBufferForBuffer(
-      evaluationCB, buffers->readbackBuffer,
-      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-      VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT
-    );
     submitAndWait(evaluationCB);
 
     vk_helper::copyReadbackBufferToHost(
@@ -6325,7 +6325,7 @@ void NeuralNet::getOutput(
       if(numMetaFeatures > 0)
         verifyInput("meta", inputBuffers->userInputMetaBuffer, buffers->inputMetaUploadOffset, inputMetaBytes);
 
-      submitAndWait(evaluationCB, false);
+      submitAndWait(evaluationCB);
       std::vector<float> repeatedValue(valueBytes / sizeof(float));
       std::vector<float> repeatedScore(scoreValueBytes / sizeof(float));
       vk_helper::copyReadbackBufferToHost(
@@ -6551,8 +6551,10 @@ void NeuralNet::getOutput(
     }
 
     dumpLayerBufferSnapshots(handle);
-    res = vkResetCommandPool(handle->device, handle->commandPool, 0);
-    CHECK_VK_MSG("Reset handle command pool", res);
+    if(!cacheEvaluation) {
+      res = vkResetCommandBuffer(evaluationCB, 0);
+      CHECK_VK_MSG("Reset uncached evaluation command buffer", res);
+    }
 
   #ifdef VK_BENCHMARK
     handle->dumpVulkanBenchmark(computeHandle->model->modelName);
@@ -6877,6 +6879,11 @@ bool NeuralNet::testEvaluateBatchNorm(
     Logger* logger = nullptr;
     auto ctx = createComputeContextForTesting({0}, nullptr, nnXLen, nnYLen, useFP16, useNHWC);
     auto handle = new ComputeHandleInternal(ctx,0, useNHWC, useNHWC);
+    if(useNHWC && handle->pipelines->batchNormMaskIdentityNHWC.pipeline == VK_NULL_HANDLE) {
+      delete handle;
+      freeComputeContext(ctx);
+      return false;
+    }
     ActivationLayerDesc actDesc;
     actDesc.activation = ACTIVATION_IDENTITY;
     BatchNormLayer *layer = new BatchNormLayer(handle, desc, &actDesc, useFP16);
@@ -7050,7 +7057,7 @@ bool NeuralNet::testEvaluateBatchNorm(
       freeComputeContext(ctx);
       return false;
     }
-    if(useNHWC && !handle->tuneParams.hgemmCooperativeMatrixNHWC.isValid()) {
+    if(useNHWC && handle->pipelines->hgemmCooperativeMatrixNHWC.pipeline == VK_NULL_HANDLE) {
       delete handle;
       freeComputeContext(ctx);
       return false;
@@ -7297,8 +7304,7 @@ bool NeuralNet::testEvaluateBatchNorm(
 
     ComputeContext* ctx = createComputeContextForTesting({gpuId}, logger, nnXLen, nnYLen, useFP16, false);
     ComputeHandleInternal* handle = new ComputeHandleInternal(ctx,static_cast<int>(gpuId), useFP16, false);
-    if(useNHWC && (!handle->usingFP16Storage ||
-       !handle->tuneParams.hgemmCooperativeMatrixNHWC.isValid())) {
+    if(useNHWC && handle->pipelines->hgemmCooperativeMatrixNHWC.pipeline == VK_NULL_HANDLE) {
       delete handle;
       freeComputeContext(ctx);
       return false;

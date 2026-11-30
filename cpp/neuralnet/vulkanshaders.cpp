@@ -743,7 +743,7 @@ namespace vk_shader {
     printPipelineCreation = print;
     VkResult result;
     const bool supportsNHWC =
-      tuneParams.vulkan.canUseCooperativeMatrix &&
+      tuneParams.vulkan.shouldUseNHWC && tuneParams.vulkan.canUseCooperativeMatrix &&
       tuneParams.vulkan.canUseFP16Storage && tuneParams.vulkan.canUseFP16Compute &&
       tuneParams.vulkan.shouldUseFP16Storage && tuneParams.vulkan.shouldUseFP16Compute;
     // HGemmCooperativeMatrixNHWCTuneParams transformerNHWCConvParams = tuneParams.hgemmCooperativeMatrixNHWC;
@@ -755,7 +755,8 @@ namespace vk_shader {
     const bool buildTransformerAttentionNHWC =
       qHeadDim > 0 && vHeadDim > 0 &&
       supportsNHWC;
-    if(supportsNHWC && tuneParams.vulkan.canUseCooperativeMatrix &&
+    if(tuneParams.vulkan.shouldUseHgemmCooperativeMatrixNCHW &&
+       tuneParams.vulkan.canUseCooperativeMatrix && tuneParams.vulkan.shouldUseFP16Storage &&
        tuneParams.hgemmCooperativeMatrixNCHW.isValid()) {
       if((result = createHgemmCooperativeMatrixNCHW(
            hgemmCooperativeMatrixNCHW, tuneParams.hgemmCooperativeMatrixNCHW
@@ -773,7 +774,8 @@ namespace vk_shader {
         }
       }
     }
-    if(supportsNHWC && tuneParams.transformerDualGemmSwiGLU.isValid()) {
+    if(supportsNHWC && tuneParams.vulkan.shouldUseTransformerDualGemmSwiGLU &&
+       tuneParams.transformerDualGemmSwiGLU.isValid()) {
       if((result = createTransformerDualGemmSwiGLU(
            transformerDualGemmSwiGLU, tuneParams.transformerDualGemmSwiGLU
          )) != VK_SUCCESS)
@@ -827,11 +829,8 @@ namespace vk_shader {
     }
     if((result = createAddPointWise(addPointWise, tuneParams.pointwise, tuneParams.vulkan)) != VK_SUCCESS) return result;
     if((result = createXgemmDirectBatchedTT(xgemmDirectBatchedTT, tuneParams.xgemmDirect, tuneParams.vulkan)) != VK_SUCCESS) return result;
-    if(tuneParams.vulkan.canUseCooperativeMatrix &&
-       tuneParams.vulkan.canUseFP16Storage &&
-       tuneParams.vulkan.canUseFP16Compute &&
-       tuneParams.vulkan.shouldUseFP16Storage &&
-       tuneParams.vulkan.shouldUseFP16Compute &&
+    if(!tuneParams.vulkan.shouldUseNHWC && tuneParams.vulkan.shouldUseCooperativeMatrix &&
+       tuneParams.vulkan.canUseCooperativeMatrix && tuneParams.vulkan.shouldUseFP16Storage &&
        tuneParams.hgemmCooperativeMatrix.isValid()) {
       if((result = createHgemmCooperativeMatrix(
            hgemmCooperativeMatrix, tuneParams.hgemmCooperativeMatrix
@@ -925,10 +924,11 @@ namespace vk_shader {
         : createTransformerScaleDotProductNaive(transformerScaleDotProductNaive, qHeadDim, vHeadDim, tuneParams.vulkan);
       if(result != VK_SUCCESS)
         return result;
-      if(supportsNHWC && tuneParams.transformerCooperativeMatrixNCHW.isValid()) {
+      if(tuneParams.vulkan.shouldUseTransformerCooperativeMatrixNCHW &&
+         tuneParams.transformerCooperativeMatrixNCHW.isValid()) {
         if((result = createTransformerScaleDotProductCooperative(transformerScaleDotProductCooperative, tuneParams.transformerCooperativeMatrixNCHW, qHeadDim, vHeadDim, tuneParams.vulkan, false)) != VK_SUCCESS) return result;
       }
-      if(buildTransformerAttentionNHWC) {
+      if(buildTransformerAttentionNHWC && tuneParams.vulkan.shouldUseTransformerCooperativeMatrixNHWC) {
         if((result = createTransformerScaleDotProductCooperative(transformerScaleDotProductCooperativeNHWC, tuneParams.transformerCooperativeMatrixNHWC, qHeadDim, vHeadDim, tuneParams.vulkan, true)) != VK_SUCCESS) return result;
       }
     }

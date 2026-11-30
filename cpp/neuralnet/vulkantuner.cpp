@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "../core/fileutils.h"
+#include "../core/hash.h"
 #include "../core/makedir.h"
 #include "../core/rand.h"
 #include "../core/test.h"
@@ -46,11 +47,11 @@ namespace {
 
 int VulkanTuner::getPaddedNNXYLen(const VulkanTuneParams& config, bool usingFP16Storage, int logicalXYSize) {
   const auto& mode = config.vulkan;
-  if(!usingFP16Storage || !mode.canUseCooperativeMatrix || !mode.shouldUseFP16Compute)
+  if(!usingFP16Storage || !mode.canUseCooperativeMatrix)
     return logicalXYSize;
 
   int alignment = 1;
-  if(mode.shouldUseCooperativeMatrix && config.hgemmCooperativeMatrixNHWC.isValid())
+  if(mode.shouldUseNHWC && config.hgemmCooperativeMatrixNHWC.isValid())
     alignment = config.hgemmCooperativeMatrixNHWC.MWG;
   if(mode.shouldUseHgemmCooperativeMatrixNCHW && config.hgemmCooperativeMatrixNCHW.isValid())
     alignment = std::lcm(alignment, config.hgemmCooperativeMatrixNCHW.getRequiredSpatialAlignment());
@@ -1278,15 +1279,15 @@ bool VulkanTuneParams::isValid() const {
     return false;
   if(vulkan.shouldUseFP16Compute && !vulkan.canUseFP16Compute)
     return false;
-  if(vulkan.shouldUseCooperativeMatrix && !vulkan.canUseCooperativeMatrix)
+  if(vulkan.shouldUseCooperativeMatrix &&
+     (!vulkan.canUseCooperativeMatrix || !vulkan.shouldUseFP16Storage))
     return false;
   if(vulkan.shouldUseNHWC &&
      (!vulkan.shouldUseCooperativeMatrix ||
       !vulkan.shouldUseFP16Storage || !vulkan.shouldUseFP16Compute))
     return false;
   if(vulkan.shouldUseHgemmCooperativeMatrixNCHW &&
-     (!vulkan.canUseCooperativeMatrix ||
-      !vulkan.shouldUseFP16Storage || !vulkan.shouldUseFP16Compute))
+     (!vulkan.canUseCooperativeMatrix || !vulkan.shouldUseFP16Storage))
     return false;
   if(vulkan.shouldUseTransformerCooperativeMatrixNCHW &&
      (!vulkan.canUseCooperativeMatrix || !vulkan.canUseFP16Compute || !vulkan.shouldUseFP16Storage))
@@ -1545,6 +1546,8 @@ void VulkanTuneParams::save(const string& filename, const VulkanTuneParams& conf
     "vulkan.shouldUseTransformerCooperativeMatrixNHWC",
     config.vulkan.shouldUseTransformerCooperativeMatrixNHWC
   );
+  if(!config.gemmSelectionKey.empty())
+    out << "gemmSelectionKey=" << config.gemmSelectionKey << "\n";
   writeTuningProfile(out, "", static_cast<const VulkanTuningProfile&>(config));
   for(const auto& entry: config.tuningRecords) {
     const string prefix = "tuning." + entry.first;
@@ -1636,7 +1639,8 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename, bool* needsRewri
     transformerRoleParameters += (legacy ? values.count(name + ".profile") : 0) + 10 * values.count(name + ".WGD");
   if(values.size() != (nv2Parameters ? 175 : 173) + (stageParameter ? 1 : 0) + (preNormParameters ? 4 : 0) +
      (hasResidualPreNormChoice ? 1u : 0u) + (residualPreNormParameters ? 4u : 0u) +
-     (transformerXgemmParameters ? 10u : 0u) + transformerRoleParameters + xgemmStagingParameters)
+     (transformerXgemmParameters ? 10u : 0u) + transformerRoleParameters + xgemmStagingParameters +
+     values.count("gemmSelectionKey"))
     throw IOError("VulkanTuneParams::load: unexpected number of parameters in " + filename);
 
   const auto readProfile = [&](const string& prefix, VulkanTuneParams& profile) {
@@ -1852,6 +1856,8 @@ VulkanTuneParams VulkanTuneParams::load(const string& filename, bool* needsRewri
 
   VulkanTuneParams config;
   config.tuningRecords = std::move(tuningRecords);
+  if(const auto key = values.find("gemmSelectionKey"); key != values.end())
+    config.gemmSelectionKey = key->second;
   config.vulkan.canUseFP16Storage = getBoolParam(values, "vulkan.canUseFP16Storage", filename);
   config.vulkan.canUseFP16Compute = getBoolParam(values, "vulkan.canUseFP16Compute", filename);
   config.vulkan.canUseCooperativeMatrix = getBoolParam(values, "vulkan.canUseCooperativeMatrix", filename);
@@ -2092,6 +2098,23 @@ vector<VulkanTuner::GemmTuneCase> VulkanTuner::getGemmTuningCases(
   return cases;
 }
 
+namespace {
+  string gemmModelKey(const VulkanTuner::ModelInfoForTuning& model) {
+    ostringstream key;
+    key << model.modelVersion << "," << model.trunkNumChannels << "," << model.transformerHeadDim
+        << "," << model.transformerVHeadDim << "," << model.transformerUseRope << ","
+        << model.transformerLearnableRope;
+    for(const auto& c: model.gemmLayers)
+      key << "/c" << static_cast<int>(c.kind) << "," << c.inChannels << "," << c.outChannels << "," << c.weight;
+    for(const auto& p: model.transformerProjections)
+      key << "/p" << static_cast<int>(p.role) << "," << p.inChannels << "," << p.outChannels
+          << "," << p.packedOutput << "," << p.fusedFFNInput;
+    for(const auto& a: model.attentionShapes)
+      key << "/a" << a.heads << "," << a.kvHeads << "," << a.inChannels;
+    return Global::uint64ToHexString(Hash::simpleHash(key.str().c_str()));
+  }
+}
+
 string VulkanTuner::defaultDirectory(bool makeDir, const string& homeDataDirOverride) {
   string dir = HomeData::getHomeDataDir(true, homeDataDirOverride) + "/vulkantuning";
   if(makeDir)
@@ -2133,6 +2156,19 @@ VulkanTuner::defaultFileName(
 }
 
 namespace {
+  string gemmSelectionKey(
+    const VulkanDeviceInfo& deviceInfo, int batchSize, int nnXLen, int nnYLen,
+    const VulkanTuner::ModelInfoForTuning& model, enabled_t useFP16Mode, enabled_t useNHWCMode
+  ) {
+    ostringstream key;
+    key << "1/" << deviceInfo.properties.vendorID << "/" << deviceInfo.properties.deviceID << "/"
+        << deviceInfo.properties.driverVersion << "/" << deviceInfo.properties.apiVersion << "/"
+        << deviceInfo.properties.limits.maxComputeSharedMemorySize << "/" << batchSize << "/"
+        << nnXLen << "/" << nnYLen << "/" << gemmModelKey(model) << "/"
+        << useFP16Mode.toString() << "/" << useNHWCMode.toString();
+    return Global::uint64ToHexString(Hash::simpleHash(key.str().c_str()));
+  }
+
   bool selectHgemmCooperativeMatrixProperties(
     const VulkanDevice* device,
     HGemmCooperativeMatrixNCHWTuneParams& params,
@@ -2297,6 +2333,9 @@ namespace {
     vector<float>* transformerXgemmCpuReference = nullptr;
     const vector<VulkanTuner::GemmTuneCase>* transformerXgemmCases = nullptr;
     const VulkanTuneParams* selectedGemmConfig = nullptr;
+    const vector<VulkanTuner::GemmTuneCase>* matchedProjectionCases = nullptr;
+    const vector<VulkanTuner::GemmTuneCase>* matchedSpatialCases = nullptr;
+    bool requireTransformerNHWC = false;
     map<string, VulkanTuneParams::TuningRecord>* tuningRecords = nullptr;
     bool onlyMissing = false;
     mutable string lastPrintedTuningParams = string();
@@ -2321,6 +2360,17 @@ namespace {
            config.vulkan.shouldUseFP16Storage &&
            config.vulkan.shouldUseFP16Compute &&
            config.vulkan.shouldUseCooperativeMatrix;
+  }
+
+  bool transformerProjectionsFitNHWC(const VulkanTuner::ModelInfoForTuning& model, const VulkanTuneParams& config) {
+    const auto& params = config.hgemmCooperativeMatrixNHWC;
+    return params.isValid() && model.transformerHeadDim > 0 && model.transformerVHeadDim > 0 &&
+      all_of(model.transformerProjections.begin(), model.transformerProjections.end(), [&](const auto& projection) {
+        const int outChannels = projection.packedOutput
+          ? vk_helper::roundUpToMultipleInt(projection.outChannels, params.NWG) : projection.outChannels;
+        return projection.inChannels % 4 == 0 && outChannels % 4 == 0 &&
+          projection.inChannels % params.KWG == 0 && outChannels % params.NWG == 0;
+      });
   }
 
   bool comparesScalarAndCooperativeAttention(const TuningContext& context, const VulkanTuneParams& config) {
@@ -2532,6 +2582,12 @@ namespace {
     const string& tunerName,
     const TuningContext& context
   ) {
+    if(context.matchedSpatialCases != nullptr &&
+       (tunerName == "xgemmDirect" || tunerName == "hgemmCooperativeMatrixNCHW"))
+      return *context.matchedSpatialCases;
+    if(context.matchedProjectionCases != nullptr &&
+       (tunerName == "transformerXgemm" || tunerName == "hgemmCooperativeMatrixNHWC"))
+      return *context.matchedProjectionCases;
     if(context.transformerPhysicalLayout != nullptr && tunerName == "hgemmCooperativeMatrixNHWC") {
       vector<GemmTuneCase> cases;
       for(const auto& projection: context.modelInfo.transformerProjections) {
@@ -3199,7 +3255,8 @@ namespace {
           casePlan.gemmCases = {gemmCase};
           casePlan.totalRuns = 3;
           casePlan.warmupRuns = 0;
-          if(context.transformerPhysicalLayout != nullptr || plan.kernelName == "transformerXgemm") {
+          if(context.transformerPhysicalLayout != nullptr || context.matchedProjectionCases != nullptr ||
+             context.matchedSpatialCases != nullptr || plan.kernelName == "transformerXgemm") {
             casePlan.warmupRuns = plan.warmupRuns / plan.gemmCases.size();
             casePlan.totalRuns = casePlan.warmupRuns + plan.timedRuns() / plan.gemmCases.size();
           }
@@ -3327,9 +3384,7 @@ namespace {
         return params.KWG > 0 ? std::lcm(params.NWG, params.KWG) : params.NWG;
       };
       int nhwcSpatialAlignment = 1;
-      const bool cooperativePadding = config.vulkan.shouldUseCooperativeMatrix &&
-        config.vulkan.shouldUseFP16Storage && config.vulkan.shouldUseFP16Compute;
-      if(useNHWC || cooperativePadding) {
+      if(useNHWC) {
         const auto addNhwcSpatialAlignment = [&](const auto& params) {
           if(params.MWG > 0)
             nhwcSpatialAlignment = std::lcm(nhwcSpatialAlignment, params.MWG);
@@ -3359,7 +3414,7 @@ namespace {
         config.vulkan.shouldUseHgemmCooperativeMatrixNCHW &&
         config.hgemmCooperativeMatrixNCHW.isValid();
       const bool usePaddedNCHWXY =
-        plan.kernelName == "hgemmCooperativeMatrixNCHW" || useNCHWCooperativeMatrix || cooperativePadding;
+        plan.kernelName == "hgemmCooperativeMatrixNCHW" || useNCHWCooperativeMatrix;
       const bool attentionUseFP16Storage = config.vulkan.canUseFP16Storage &&
         config.vulkan.canUseFP16Compute && config.vulkan.shouldUseFP16Storage;
       const size_t xySize = packedScalarAttention || plan.kernelName == "transformerXgemm"
@@ -3467,7 +3522,8 @@ namespace {
         plan.kernelName == "hgemmCooperativeMatrix" ||
         plan.kernelName == "hgemmCooperativeMatrixNHWC" ||
         plan.kernelName == "hgemmCooperativeMatrixNCHW";
-      const bool openCLWinogradInputs = plan.kernelName == "hgemmCooperativeMatrix";
+      const bool matchedProjection = context.matchedProjectionCases != nullptr;
+      const bool packedProjection = matchedProjection && plan.gemmCases.front().packedProjection;
       const ConvTuneParams& transformConvParams =
         plan.kernelName.find("5x5") != string::npos ||
         (winogradGemm && plan.gemmCases.front().kind == GemmTuneCase::Kind::Winograd5x5)
@@ -3475,7 +3531,7 @@ namespace {
       const int tilesX = (context.nnXLen + transformConvParams.outTileXSize - 1) / transformConvParams.outTileXSize;
       const int tilesY = (context.nnYLen + transformConvParams.outTileYSize - 1) / transformConvParams.outTileYSize;
       const size_t transformTiles = batchSize * static_cast<size_t>(tilesX) * static_cast<size_t>(tilesY);
-      const int logicalM = denseGemm ? static_cast<int>(batchSize) : winogradGemm
+      const int logicalM = matchedProjection ? static_cast<int>(logicalXYSize) : denseGemm ? static_cast<int>(batchSize) : winogradGemm
         ? static_cast<int>(batchSize) * tilesX * tilesY : nhwcCooperative
         ? (context.transformerPhysicalLayout != nullptr ? context.transformerPhysicalSpatialSize : static_cast<int>(logicalXYSize))
         : directGemm ? static_cast<int>(xySize) : static_cast<int>(batchSize) * tilesX * tilesY;
@@ -3501,14 +3557,25 @@ namespace {
         int gemmM;
         int gemmN;
         int gemmK;
+        int aRowStride;
+        int cRowStride;
       };
       const auto getGemmDimensions = [&](int inChannels, int outChannels) {
         const int runLogicalK = inChannels;
         GemmDimensions dimensions = {
           logicalM, std::max(1, outChannels), std::max(1, runLogicalK), logicalM,
-          std::max(1, outChannels), std::max(1, runLogicalK)
+          std::max(1, outChannels), std::max(1, runLogicalK), 0, 0
         };
-        if(cooperative && directGemm) {
+        if(matchedProjection) {
+          dimensions.gemmM = static_cast<int>(xySize);
+          if(packedProjection)
+            dimensions.gemmN = context.transformerPhysicalLayout != nullptr
+              ? vk_helper::roundUpToMultipleInt(outChannels, context.transformerPhysicalLayout->NWG)
+              : VulkanTuner::getPackedProjectionOutChannels(
+                  config, attentionUseFP16Storage, dimensions.gemmM, inChannels, outChannels
+                );
+        }
+        else if(cooperative && directGemm) {
           dimensions.gemmM = vk_helper::roundUpToMultipleInt(
             dimensions.logicalM, config.hgemmCooperativeMatrixNCHW.getRequiredSpatialAlignment()
           );
@@ -3530,11 +3597,14 @@ namespace {
             dimensions.logicalK, cooperative ? (nhwcCooperative ? activeNhwcParams.KWG : config.hgemmCooperativeMatrix.KWG) : xgemmParams.KWG
           );
           if(nhwcCooperative && context.transformerPhysicalLayout == nullptr) {
-            const int alignment = std::lcm(activeNhwcParams.NWG, activeNhwcParams.KWG);
+            const int alignment = std::lcm(4, std::lcm(activeNhwcParams.NWG, activeNhwcParams.KWG));
             dimensions.gemmN = vk_helper::roundUpToMultipleInt(dimensions.logicalN, alignment);
             dimensions.gemmK = vk_helper::roundUpToMultipleInt(dimensions.logicalK, alignment);
           }
         }
+        const int strideAlignment = matchedProjection && nhwcCooperative ? std::lcm(nhwcChannelAlignment, 4) : 1;
+        dimensions.aRowStride = vk_helper::roundUpToMultipleInt(dimensions.gemmK, strideAlignment);
+        dimensions.cRowStride = vk_helper::roundUpToMultipleInt(dimensions.gemmN, strideAlignment);
         return dimensions;
       };
       const GemmDimensions maxGemm = getGemmDimensions(
@@ -3555,10 +3625,10 @@ namespace {
         maxChannels, static_cast<size_t>(std::max(activeKPaddingMult, activeNPaddingMult))
       );
       const int gemmFilterBatches = directGemm || (nhwcCooperative && !winogradGemm) ? 1 : gemmBatch;
-      const size_t gemmOutputElements = static_cast<size_t>(gemmBatch) * gemmM * gemmN;
+      const size_t gemmOutputElements = static_cast<size_t>(gemmBatch) * gemmM * maxGemm.cRowStride;
       // Direct GEMM can access a vector SSBO entry even in its scalar edge path.
       const size_t gemmBindingElements[] = {
-        vk_helper::roundUpToMultiple(static_cast<size_t>(gemmBatch) * gemmM * gemmK, size_t(4)),
+        vk_helper::roundUpToMultiple(static_cast<size_t>(gemmBatch) * gemmM * maxGemm.aRowStride, size_t(4)),
         vk_helper::roundUpToMultiple(static_cast<size_t>(gemmFilterBatches) * gemmN * gemmK, size_t(4)),
         vk_helper::roundUpToMultiple(gemmOutputElements, size_t(4))
       };
@@ -3632,7 +3702,7 @@ namespace {
       ) * sizeof(float);
       // Distinct production layers have distinct filters. Keep the activation
       // buffers shared, as in the runtime workspace, but rotate filter addresses.
-      const uint32_t filterCopies = (context.transformerPhysicalLayout != nullptr && nhwcCooperative) ||
+      const uint32_t filterCopies = ((context.transformerPhysicalLayout != nullptr || matchedProjection) && nhwcCooperative) ||
         plan.kernelName == "transformerXgemm"
         ? static_cast<uint32_t>(std::max(1.0, plan.gemmCases.front().weight)) : 1;
       vector<VulkanBuffer*>& tuningBuffers = resources.tuningBuffers;
@@ -3924,7 +3994,7 @@ namespace {
           if(packedScalarAttention && useHalf)
             elements = vk_helper::roundUpToMultiple(elements, size_t(2));
           vector<float> data(upload ? elements : 0, 0.0f);
-          Rand rand(openCLWinogradInputs && binding < 2
+          Rand rand(winogradGemm && binding < 2
             ? string(binding == 0 ? "tuneHGemmWmma3x3Input" : "tuneHGemmWmma3x3Filter")
             : "VulkanTunerInput:" + to_string(binding));
           if(!isOutput) {
@@ -3940,9 +4010,9 @@ namespace {
                     data[denseGemm
                       ? x * gemmK + k
                       : nhwcCooperative && binding == 0
-                      ? (static_cast<size_t>(n) * width + x) * gemmK + k
+                      ? (static_cast<size_t>(n) * width + x) * maxGemm.aRowStride + k
                       : (static_cast<size_t>(n) * gemmK + k) * width + x] =
-                      openCLWinogradInputs
+                      winogradGemm
                         ? static_cast<float>(rand.nextDouble(binding == 0 ? 1.0 : openCLWinogradFilterScale))
                         : static_cast<float>(rand.nextDouble() - 0.5) / sqrtf(static_cast<float>(logicalK));
               if(cpuReference != nullptr) {
@@ -4166,7 +4236,7 @@ namespace {
               double sum = 0.0;
               for(int k = 0; k < dimensions.logicalK; k++)
                 sum += static_cast<double>(gemmInput[denseGemm ? x * dimensions.gemmK + k : nhwcCooperative
-                  ? (static_cast<size_t>(n) * dimensions.gemmM + x) * dimensions.gemmK + k
+                  ? (static_cast<size_t>(n) * dimensions.gemmM + x) * dimensions.aRowStride + k
                   : (static_cast<size_t>(n) * dimensions.gemmK + k) * dimensions.gemmM + x
                 ]) * gemmFilter[
                   denseGemm ? y * dimensions.gemmK + k :
@@ -4177,7 +4247,7 @@ namespace {
                 resultValue = half_float::half_cast<float>(half_float::half_cast<half_t>(resultValue));
               cpuReference->push_back(resultValue);
             };
-            if(nhwcCooperative || denseGemm) {
+            if((nhwcCooperative && !matchedProjection) || denseGemm) {
               for(int x = 0; x < dimensions.logicalM; x++)
                 for(int y = 0; y < dimensions.logicalN; y++)
                   appendValue(x, y);
@@ -4644,6 +4714,8 @@ namespace {
         int runGemmM,
         int runGemmN,
         int runGemmK,
+        int aRowStride,
+        int cRowStride,
         size_t repeat
       ) {
         const int batchSize = std::max(1, runBatchSize);
@@ -4695,8 +4767,8 @@ namespace {
         }
         else if(pipeline->name.find("hgemm_cooperative_matrix_nhwc_") == 0) {
           vk_shader::push::HGemmCooperativeMatrixNHWCParams params = {
-            runGemmM, runGemmN, runGemmK, runGemmK, runGemmN,
-            runGemmM * runGemmK, winogradGemm ? runGemmK * runGemmN : 0, runGemmM * runGemmN
+            runGemmM, runGemmN, runGemmK, aRowStride, cRowStride,
+            runGemmM * aRowStride, winogradGemm ? runGemmK * runGemmN : 0, runGemmM * cRowStride
           };
           push(params);
           dispatch(runGemmM / activeNhwcParams.MWG, runGemmN / activeNhwcParams.NWG, gemmBatch);
@@ -5036,7 +5108,7 @@ namespace {
             targetCommandBuffer, pipeline, descriptorSets[i + (repeat % filterCopies) * pipelines.size()], runBatchSize,
             runInChannels, runOutChannels, pipeline->name.find("transformer_swiglu") == 0
               ? swiGLUChannelsForRun(repeat) : runChannels,
-            runGemm.gemmM, runGemm.gemmN, runGemm.gemmK, repeat
+            runGemm.gemmM, runGemm.gemmN, runGemm.gemmK, runGemm.aRowStride, runGemm.cRowStride, repeat
           );
           if(plan.kernelName == "hgemmCooperativeMatrixNCHW") {
             vk_helper::barrierCommandBufferForBuffer(
@@ -5201,7 +5273,7 @@ namespace {
       }
       // Production projections execute in a forward command buffer without a host
       // fence between kernels. Keep other tuners' submission policy unchanged.
-      const size_t runsPerSubmission = context.transformerPhysicalLayout != nullptr ||
+      const size_t runsPerSubmission = context.transformerPhysicalLayout != nullptr || matchedProjection ||
         plan.kernelName == "transformerXgemm" ? 32 : MAX_TUNER_RUNS_PER_SUBMISSION;
       // Zero-weight runs are timestamped too, matching OpenCL event handling.
       for(size_t repeat = 0; repeat < plan.warmupRuns; repeat++) {
@@ -5507,7 +5579,7 @@ namespace {
             plan.gemmCases[caseIndex].inChannels, plan.gemmCases[caseIndex].outChannels
           );
           const int outputRows = dimensions.gemmM;
-          const int outputChannels = dimensions.gemmN;
+          const int outputChannels = dimensions.cRowStride;
           const size_t count = static_cast<size_t>(gemmBatch) * outputRows * outputChannels;
           vector<float> output(count);
           if(useFP16) {
@@ -5528,10 +5600,18 @@ namespace {
             return false;
           }
           if(nhwcCooperative || denseGemm) {
-            for(int n = 0; n < gemmBatch; n++)
-              for(int x = 0; x < dimensions.logicalM; x++)
+            for(int n = 0; n < gemmBatch; n++) {
+              if(matchedProjection) {
                 for(int y = 0; y < dimensions.logicalN; y++)
-                  readback.push_back(output[(static_cast<size_t>(n) * outputRows + x) * outputChannels + y]);
+                  for(int x = 0; x < dimensions.logicalM; x++)
+                    readback.push_back(output[(static_cast<size_t>(n) * outputRows + x) * outputChannels + y]);
+              }
+              else {
+                for(int x = 0; x < dimensions.logicalM; x++)
+                  for(int y = 0; y < dimensions.logicalN; y++)
+                    readback.push_back(output[(static_cast<size_t>(n) * outputRows + x) * outputChannels + y]);
+              }
+            }
           }
           else {
             for(int n = 0; n < gemmBatch; n++)
@@ -7799,6 +7879,12 @@ namespace {
     static string name() { return "transformerXgemm"; }
     static bool isValid(const VulkanTuneParams& config) { return config.transformerXgemm.isValid(); }
 
+    static VulkanTuneParams reference(const VulkanTuneParams& current, const VulkanTuneParams&) {
+      VulkanTuneParams result = current;
+      result.transformerXgemm = XgemmDirectTuner::openCLReferenceParams();
+      return result;
+    }
+
     static vector<VulkanTuneParams> candidates(
       const VulkanTuneParams& current, bool full, const TuningContext& context
     ) {
@@ -8939,7 +9025,8 @@ namespace {
     return config.vulkan.canUseCooperativeMatrix &&
            config.vulkan.canUseFP16Storage && config.vulkan.canUseFP16Compute &&
            config.hgemmCooperativeMatrixNHWC.DB == 0 &&
-           isValidCooperativeMatrixTuneParams(context, config.hgemmCooperativeMatrixNHWC);
+           isValidCooperativeMatrixTuneParams(context, config.hgemmCooperativeMatrixNHWC) &&
+           (!context.requireTransformerNHWC || transformerProjectionsFitNHWC(context.modelInfo, config));
   }
 
   template<>
@@ -9893,8 +9980,11 @@ namespace {
       }
     }
     runTuner<GPoolTuner>(context, config);
-    if(plan.attentionNHWC)
-      tuneTransformerCooperativeMatrix<true>(context, config, numeric_limits<double>::quiet_NaN());
+    if(plan.attentionNHWC) {
+      if(!config.vulkan.shouldUseTransformerCooperativeMatrixNHWC ||
+         !tuningComplete("transformerScaleDotProductCooperativeMatrixNHWC", context))
+        tuneTransformerCooperativeMatrix<true>(context, config, numeric_limits<double>::quiet_NaN());
+    }
     else if(plan.attentionNCHW) {
       const double scalarCallsPerSecond = runTuner<TransformerScaleDotProductTuner>(context, config);
       tuneTransformerCooperativeMatrix<false>(context, config, scalarCallsPerSecond);
@@ -9907,157 +9997,321 @@ namespace {
       runTuner<SpatialRMSNormTuner>(context, config);
   }
 
-  bool tuneXgemm16(
-    const TuningContext& context,
-    VulkanTuneParams& config,
-    double fp32CallsPerSecond
-  ) {
-    if(!config.vulkan.canUseFP16Storage || !config.vulkan.canUseFP16Compute) {
-      if(context.logger != nullptr)
-        context.logger->write(
-          "Skipping Vulkan xgemm16 tuning: FP16 storage or compute is unavailable, selected=false"
-        );
-      return false;
-    }
-    if(!isfinite(fp32CallsPerSecond) || fp32CallsPerSecond <= 0.0) {
-      if(context.logger != nullptr)
-        context.logger->write(
-          "Skipping Vulkan xgemm16 tuning: FP32 xgemm tuning failed, selected=false"
-        );
-      return false;
-    }
+  constexpr double RESNET_COOPERATIVE_RATIO = 0.9;
+  constexpr double RESNET_FP16_RATIO = 1.2;
 
-    VulkanTuneParams tunedConfig = config;
-    tunedConfig.vulkan.shouldUseFP16Storage = true;
-    tunedConfig.vulkan.shouldUseFP16Compute = true;
-    const double fp16CallsPerSecond = runTuner<Xgemm16Tuner>(context, tunedConfig);
-    if(!isfinite(fp16CallsPerSecond) || fp16CallsPerSecond <= 0.0) {
-      config.xgemm16 = config.xgemm;
+  bool selectResNetCooperative(double fp32Rate, double fp16Rate, double cooperativeRate) {
+    return VulkanTuner::isFastEnough(cooperativeRate, fp32Rate, RESNET_COOPERATIVE_RATIO) &&
+      (fp16Rate <= 0.0 || cooperativeRate / RESNET_COOPERATIVE_RATIO > fp16Rate / RESNET_FP16_RATIO);
+  }
+
+  array<size_t, 4> transformerGemmOrder(const array<double, 4>& rates) {
+    array<size_t, 4> order{0, 1, 2, 3};
+    // The cooperative NHWC candidate follows NCHW at equal throughput.
+    stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rates[a] > rates[b]; });
+    return order;
+  }
+
+  string gemmRate(double rate) {
+    return rate > 0.0 && isfinite(rate) ? Global::strprintf("%.6g", rate) : "unavailable";
+  }
+
+  template<typename Tuner>
+  double measureGemmPath(
+    const TuningContext& context, const VulkanTuneParams& config,
+    vector<float>* output = nullptr, vector<float>* cpuReference = nullptr
+  ) try {
+    auto plan = makeMeasurementPlan(Tuner::name(), context);
+    if(plan.gemmCases.empty())
+      return 0.0;
+    plan.warmupRuns = 4 * plan.gemmCases.size();
+    plan.totalRuns = 20 * plan.gemmCases.size();
+    ComputePipelines pipelines(context.device->device, context.tuningDeviceInfo, nullptr, false);
+    vector<const Pipeline*> targets;
+    const VkResult result = Tuner::create(context, config, pipelines, targets);
+    context.device->recordDeviceLoss(result, "GEMM path comparison pipeline creation");
+    requireTuningDevice(context, Tuner::name());
+    if(result != VK_SUCCESS)
+      return 0.0;
+    vector<float> readback, localReference;
+    auto& reference = cpuReference != nullptr ? *cpuReference : localReference;
+    double rate = 0.0;
+    double errorProp = 0.0;
+    string error;
+    if(!context.timer->measure(targets, config, context, plan, rate, readback, errorProp, error,
+         reference.empty() ? &reference : nullptr)) {
+      requireTuningDevice(context, Tuner::name(), error);
       if(context.logger != nullptr)
-        context.logger->write(
-          "Vulkan xgemm16 tuning failed, retaining xgemm parameters, selected=false"
-        );
-      return false;
+        context.logger->write("Vulkan GEMM path measurement failed for " + Tuner::name() + ": " + error);
+      return 0.0;
     }
-
-    config.xgemm16 = tunedConfig.xgemm16;
-    const bool computeIsFastEnough = VulkanTuner::isFastEnough(
-      fp16CallsPerSecond, fp32CallsPerSecond, VulkanTuner::FP16_COMPUTE_MIN_THROUGHPUT_RATIO
-    );
-    if(context.logger != nullptr) {
-      context.logger->write(
-        "Vulkan xgemm16 comparison: fp32=" + Global::strprintf("%.6g", fp32CallsPerSecond) +
-        " calls/s, p16s16=" + Global::strprintf("%.6g", fp16CallsPerSecond) +
-        " calls/s, required_ratio=" + Global::strprintf(
-          "%.2f",
-          VulkanTuner::FP16_COMPUTE_MIN_THROUGHPUT_RATIO
-        ) +
-        ", selected=" + (computeIsFastEnough ? "true" : "false")
-      );
+    errorProp = VulkanTuner::computeErrorProp(reference, readback);
+    if(readback.empty() || !isfinite(rate) || rate <= 0.0 ||
+       !isfinite(errorProp) || errorProp > plan.errorTolerance) {
+      if(context.logger != nullptr)
+        context.logger->write("Vulkan GEMM path validation failed for " + Tuner::name() +
+          ": relative error=" + Global::doubleToString(errorProp));
+      return 0.0;
     }
-    if(!computeIsFastEnough)
-      return false;
-
-    config.vulkan.shouldUseFP16Storage = true;
-    config.vulkan.shouldUseFP16Compute = true;
+    if(output != nullptr)
+      *output = std::move(readback);
+    return rate;
+  }
+  catch(const StringError& e) {
+    requireTuningDevice(context, Tuner::name(), e.what());
     if(context.logger != nullptr)
-      context.logger->write("Enabling Vulkan FP16 compute due to xgemm16 throughput");
-    return true;
+      context.logger->write("Vulkan GEMM path measurement failed for " + Tuner::name() + ": " + e.what());
+    return 0.0;
   }
 
-  bool tuneXgemmStorage(
-    const TuningContext& context,
-    VulkanTuneParams& config,
-    double fp32CallsPerSecond
+  void tuneResNetGemm(
+    const TuningContext& context, VulkanTuneParams& config, bool allowFP16,
+    bool forceFP16, bool canUseCooperative, bool canUseNCHW
   ) {
-    if(!config.vulkan.canUseFP16Storage || !config.vulkan.canUseFP16Compute ||
-       !isfinite(fp32CallsPerSecond) || fp32CallsPerSecond <= 0.0) {
-      if(context.logger != nullptr)
-        context.logger->write(
-          "Skipping Vulkan xgemm storage tuning: FP16 capability or FP32 xgemm baseline unavailable, selected=false"
-        );
-      return false;
+    TuningContext candidate = context;
+    candidate.selectedGemmConfig = &config;
+    if(VulkanTuner::getGemmTuningCases("xgemm", context.modelInfo, config).empty()) {
+      if(forceFP16) {
+        config.vulkan.shouldUseFP16Storage = true;
+        config.vulkan.shouldUseFP16Compute = true;
+      }
+      return;
     }
+    const bool half = allowFP16 && config.vulkan.canUseFP16Storage && config.vulkan.canUseFP16Compute;
+    const double fp32 = runTuner<XgemmTuner>(candidate, config);
+    if(fp32 <= 0.0)
+      throw StringError("Vulkan FP32 Winograd GEMM baseline failed validation");
+    config.xgemm16 = config.xgemm;
 
-    VulkanTuneParams tunedConfig = config;
-    tunedConfig.vulkan.shouldUseFP16Storage = true;
-    tunedConfig.vulkan.shouldUseFP16Compute = false;
-    const double fp16StorageCallsPerSecond = runTuner<XgemmTuner>(context, tunedConfig);
-    const bool storageIsFastEnough = VulkanTuner::isFastEnough(
-      fp16StorageCallsPerSecond, fp32CallsPerSecond, VulkanTuner::FP16_STORAGE_MIN_THROUGHPUT_RATIO
-    );
-    if(context.logger != nullptr) {
-      context.logger->write(
-        "Vulkan xgemm storage comparison: fp32=" + Global::strprintf("%.6g", fp32CallsPerSecond) +
-        " calls/s, p32s16=" + Global::strprintf("%.6g", fp16StorageCallsPerSecond) +
-        " calls/s, required_ratio=" + Global::strprintf(
-          "%.2f",
-          VulkanTuner::FP16_STORAGE_MIN_THROUGHPUT_RATIO
-        ) +
-        ", selected=" + (storageIsFastEnough ? "true" : "false")
-      );
-    }
-    if(!storageIsFastEnough)
-      return false;
-
-    config.xgemm = tunedConfig.xgemm;
-    config.vulkan.shouldUseFP16Storage = true;
-    return true;
-  }
-
-  bool tuneCooperativeMatrices(
-    const TuningContext& context,
-    VulkanTuneParams& config,
-    bool canUseHgemmCooperativeMatrix,
-    bool canUseNCHW
-  ) {
-    if(!canUseHgemmCooperativeMatrix || !config.vulkan.canUseFP16Storage ||
-       !config.vulkan.canUseFP16Compute)
-      return false;
-
-    VulkanTuneParams cooperativeConfig = config;
-    cooperativeConfig.vulkan.shouldUseFP16Storage = true;
-    cooperativeConfig.vulkan.shouldUseFP16Compute = true;
-    cooperativeConfig.vulkan.shouldUseCooperativeMatrix = true;
-    const bool transformer = context.modelInfo.transformerHeadDim > 0 &&
-      context.modelInfo.transformerVHeadDim > 0;
-    cooperativeConfig.vulkan.shouldUseNHWC = transformer;
-    if(transformer) {
-      const double rate = runTuner<HgemmCooperativeMatrixNHWCTunerImpl>(context, cooperativeConfig);
-      if(!isfinite(rate) || rate <= 0.0) {
-        if(context.logger != nullptr)
-          context.logger->write("NHWC cooperative GEMM validation failed; tuning scalar fallback workloads");
-        return false;
+    VulkanTuneParams fp16 = config;
+    fp16.vulkan.shouldUseFP16Storage = true;
+    fp16.vulkan.shouldUseFP16Compute = true;
+    const double fp16Rate = half ? runTuner<Xgemm16Tuner>(candidate, fp16) : 0.0;
+    if(fp16Rate > 0.0)
+      config.xgemm16 = fp16.xgemm16;
+    VulkanTuneParams cooperative = fp16;
+    cooperative.vulkan.shouldUseCooperativeMatrix = true;
+    const double cooperativeRate = half && canUseCooperative
+      ? runTuner<HgemmCooperativeMatrixTunerImpl>(candidate, cooperative) : 0.0;
+    const bool useCooperative = selectResNetCooperative(fp32, fp16Rate, cooperativeRate);
+    const bool useFP16Compute = forceFP16 || VulkanTuner::isFastEnough(fp16Rate, fp32, RESNET_FP16_RATIO);
+    if(forceFP16 && fp16Rate <= 0.0 && !useCooperative)
+      throw StringError("Vulkan forced FP16 Winograd GEMM failed validation");
+    config.vulkan.shouldUseFP16Storage = useFP16Compute || useCooperative;
+    config.vulkan.shouldUseFP16Compute = useFP16Compute;
+    config.vulkan.shouldUseCooperativeMatrix = useCooperative;
+    if(useCooperative)
+      config.hgemmCooperativeMatrix = cooperative.hgemmCooperativeMatrix;
+    else if(half && !useFP16Compute) {
+      VulkanTuneParams storage = config;
+      storage.vulkan.shouldUseFP16Storage = true;
+      const double storageRate = runTuner<XgemmTuner>(candidate, storage);
+      if(VulkanTuner::isFastEnough(storageRate, fp32, VulkanTuner::FP16_STORAGE_MIN_THROUGHPUT_RATIO)) {
+        config.xgemm = storage.xgemm;
+        config.vulkan.shouldUseFP16Storage = true;
       }
     }
-    else {
-      const bool hasWinograd = !getTunerGemmTuneCases("hgemmCooperativeMatrix", context).empty();
-      if(hasWinograd) {
-        const double rate = runTuner<HgemmCooperativeMatrixTunerImpl>(context, cooperativeConfig);
-        if(!isfinite(rate) || rate <= 0.0) {
+
+    if(useCooperative && canUseNCHW) {
+      cooperative = config;
+      cooperative.vulkan.shouldUseHgemmCooperativeMatrixNCHW = true;
+      auto spatial = VulkanTuner::getGemmTuningCases("hgemmCooperativeMatrixNCHW", context.modelInfo, cooperative);
+      if(!spatial.empty() && runTuner<HgemmCooperativeMatrixNCHWTunerImpl>(candidate, cooperative) > 0.0) {
+        const auto& p = cooperative.hgemmCooperativeMatrixNCHW;
+        spatial.erase(remove_if(spatial.begin(), spatial.end(), [&](const GemmTuneCase& c) {
+          return c.inChannels % p.KWG != 0 || c.outChannels % p.NWG != 0;
+        }), spatial.end());
+        TuningContext comparison = candidate;
+        comparison.matchedSpatialCases = &spatial;
+        VulkanTuneParams direct = config;
+        direct.vulkan.shouldUseFP16Storage = false;
+        direct.vulkan.shouldUseFP16Compute = false;
+        direct.vulkan.shouldUseCooperativeMatrix = false;
+        auto baseline = comparison;
+        baseline.tuningRecords = nullptr;
+        const double directRate = runTuner<XgemmDirectTuner>(baseline, direct) > 0.0
+          ? measureGemmPath<XgemmDirectTuner>(comparison, direct) : 0.0;
+        const double nchwRate = measureGemmPath<HgemmCooperativeMatrixNCHWTunerImpl>(comparison, cooperative);
+        config.vulkan.shouldUseHgemmCooperativeMatrixNCHW =
+          VulkanTuner::isFastEnough(nchwRate, directRate, RESNET_FP16_RATIO);
+        if(config.vulkan.shouldUseHgemmCooperativeMatrixNCHW)
+          config.hgemmCooperativeMatrixNCHW = p;
+        if(context.logger != nullptr)
+          context.logger->write("Vulkan ResNet 1x1 GEMM calls/s: FP32 direct=" + gemmRate(directRate) +
+            ", cooperative=" + gemmRate(nchwRate) +
+            ", selected=" + (config.vulkan.shouldUseHgemmCooperativeMatrixNCHW ? "cooperative" : "direct"));
+      }
+    }
+    if(context.logger != nullptr)
+      context.logger->write("Vulkan ResNet Winograd GEMM calls/s: FP32=" + gemmRate(fp32) +
+        ", FP16=" + gemmRate(fp16Rate) + ", cooperative=" + gemmRate(cooperativeRate) +
+        ", selected=" + (useCooperative ? "cooperative" : useFP16Compute ? "FP16" :
+          config.vulkan.shouldUseFP16Storage ? "FP32 with FP16 storage" : "FP32"));
+  }
+
+  vector<GemmTuneCase> matchedTransformerCases(const VulkanTuner::ModelInfoForTuning& model) {
+    vector<GemmTuneCase> cases;
+    for(const auto& projection: model.transformerProjections) {
+      const auto same = [&](const GemmTuneCase& c) {
+        return c.inChannels == projection.inChannels && c.outChannels == projection.outChannels &&
+          c.packedProjection == projection.packedOutput;
+      };
+      auto found = find_if(cases.begin(), cases.end(), same);
+      if(found == cases.end())
+        cases.push_back({projection.inChannels, projection.outChannels, 1.0, false,
+          GemmTuneCase::Kind::Spatial, projection.packedOutput});
+      else
+        found->weight += 1.0;
+    }
+    return cases;
+  }
+
+  bool validateNHWCPath(const TuningContext& context, VulkanTuneParams& config) {
+    try {
+      if(tuneTransformerCooperativeMatrix<true>(context, config, numeric_limits<double>::quiet_NaN()) <= 0.0 ||
+         !config.vulkan.shouldUseTransformerCooperativeMatrixNHWC)
+        return false;
+      if(!config.transformer.isSupported(context.tuningDeviceInfo.properties.limits,
+           context.modelInfo.transformerHeadDim, context.modelInfo.transformerVHeadDim))
+        config.transformer.USE_TILED_ATTN = 0;
+      ComputePipelines pipelines(context.device->device, context.tuningDeviceInfo, nullptr, false);
+      const VkResult result = pipelines.createPipelines(
+        config, context.modelInfo.transformerHeadDim, context.modelInfo.transformerVHeadDim, false
+      );
+      context.device->recordDeviceLoss(result, "NHWC path validation");
+      requireTuningDevice(context, "NHWC path validation");
+      if(result == VK_SUCCESS)
+        return true;
+      if(context.logger != nullptr)
+        context.logger->write("Vulkan NHWC pipeline validation failed: " + vk_helper::vkErrorToString(result));
+    }
+    catch(const StringError& e) {
+      requireTuningDevice(context, "NHWC path validation", e.what());
+      if(context.logger != nullptr)
+        context.logger->write("Vulkan NHWC validation failed: " + string(e.what()));
+    }
+    return false;
+  }
+
+  void selectTransformerGemm(
+    const TuningContext& context, VulkanTuneParams& config, bool canUseCooperative,
+    enabled_t useFP16Mode, enabled_t useNHWCMode
+  ) {
+    const auto cases = matchedTransformerCases(context.modelInfo);
+    TuningContext comparison = context;
+    comparison.matchedProjectionCases = &cases;
+    comparison.tuningRecords = nullptr;
+    const bool half = useFP16Mode != enabled_t::False &&
+      config.vulkan.canUseFP16Storage && config.vulkan.canUseFP16Compute;
+    array<VulkanTuneParams, 4> trial{config, config, config, config};
+    trial[1].vulkan.shouldUseFP16Storage = true;
+    trial[2].vulkan.shouldUseFP16Storage = trial[2].vulkan.shouldUseFP16Compute = true;
+    trial[3] = trial[2];
+    trial[3].vulkan.shouldUseCooperativeMatrix = trial[3].vulkan.shouldUseNHWC = true;
+    const auto precisionAllowed = [&](size_t i) {
+      return i == 0 ? useFP16Mode != enabled_t::True : half && (i == 2 || useFP16Mode != enabled_t::True);
+    };
+    array<bool, 4> valid{};
+    if(useNHWCMode != enabled_t::True) {
+      for(size_t i = 0; i < 3; i++) {
+        if(precisionAllowed(i))
+          valid[i] = runTuner<TransformerXgemmTuner>(comparison, trial[i]) > 0.0;
+      }
+    }
+    auto& nhwc = trial[3];
+    auto nhwcRecords = *context.tuningRecords;
+    auto nhwcContext = context;
+    nhwcContext.tuningRecords = &nhwcRecords;
+    if(half && canUseCooperative && useNHWCMode != enabled_t::False &&
+       context.modelInfo.transformerHeadDim > 0 && context.modelInfo.transformerVHeadDim > 0) {
+      TuningContext conv = context;
+      conv.selectedGemmConfig = &nhwc;
+      conv.requireTransformerNHWC = true;
+      conv.tuningRecords = nullptr;
+      if(getTunerGemmTuneCases("hgemmCooperativeMatrixNHWC", conv).empty())
+        conv.matchedProjectionCases = &cases;
+      valid[3] = runTuner<HgemmCooperativeMatrixNHWCTunerImpl>(conv, nhwc) > 0.0 &&
+        transformerProjectionsFitNHWC(context.modelInfo, nhwc);
+      nhwc.transformerHgemmNHWC = nhwc.hgemmCooperativeMatrixNHWC;
+      if(valid[3]) {
+        try {
+          tuneTransformerHgemmNHWC(nhwcContext, nhwc);
+        }
+        catch(const StringError& e) {
+          requireTuningDevice(context, "NHWC projection specialization", e.what());
           if(context.logger != nullptr)
-            context.logger->write("Winograd cooperative GEMM validation failed; tuning scalar fallback workloads");
-          return false;
+            context.logger->write("Vulkan NHWC projection specialization retained the convolution profile: " + string(e.what()));
         }
       }
-      bool useNCHW = false;
-      if(canUseNCHW && !getTunerGemmTuneCases("hgemmCooperativeMatrixNCHW", context).empty()) {
-        const double rate = runTuner<HgemmCooperativeMatrixNCHWTunerImpl>(context, cooperativeConfig);
-        const auto cases = getTunerGemmTuneCases("hgemmCooperativeMatrixNCHW", context);
-        const auto& p = cooperativeConfig.hgemmCooperativeMatrixNCHW;
-        useNCHW = isfinite(rate) && rate > 0.0 && any_of(cases.begin(), cases.end(), [&](const GemmTuneCase& c) {
-          return c.inChannels % p.KWG == 0 && c.outChannels % p.NWG == 0;
-        });
-      }
-      if(!hasWinograd && !useNCHW)
-        return false;
-      cooperativeConfig.vulkan.shouldUseHgemmCooperativeMatrixNCHW = useNCHW;
     }
-    config = cooperativeConfig;
+    VulkanTuneParams nhwcMeasurement = nhwc;
+    nhwcMeasurement.hgemmCooperativeMatrixNHWC = nhwc.transformerHgemmNHWC;
+    TuningContext nhwcComparison = comparison;
+    nhwcComparison.transformerPhysicalLayout = &nhwc.hgemmCooperativeMatrixNHWC;
+
+    // Recheck each tuned candidate on the same logical tensors, alternating GPU measurement order.
+    array<array<double, 3>, 4> rates{};
+    array<vector<float>, 4> outputs, cpuReferences;
+    for(size_t round = 0; round < 3; round++) {
+      for(size_t i = 0; i < trial.size(); i++) {
+        const size_t index = round % 2 == 0 ? i : trial.size() - 1 - i;
+        if(!valid[index])
+          continue;
+        double& rate = rates[index][round];
+        rate = index == 3
+          ? measureGemmPath<HgemmCooperativeMatrixNHWCTunerImpl>(
+              nhwcComparison, nhwcMeasurement, &outputs[index], &cpuReferences[index])
+          : measureGemmPath<TransformerXgemmTuner>(
+              comparison, trial[index], &outputs[index], &cpuReferences[index]);
+        valid[index] = rate > 0.0;
+      }
+    }
+    array<double, 4> median{};
+    for(size_t i = 0; i < trial.size(); i++) {
+      if(valid[i] && (!valid[0] || VulkanTuner::computeErrorProp(outputs[0], outputs[i]) <= 0.01)) {
+        sort(rates[i].begin(), rates[i].end());
+        median[i] = rates[i][1];
+      }
+    }
     if(context.logger != nullptr)
-      context.logger->write(string("Selected validated cooperative GEMM without a scalar throughput gate: ") +
-        (transformer ? "NHWC" : "NCHW/Winograd"));
-    return true;
+      context.logger->write("Vulkan Transformer projection GEMM calls/s: NCHW FP32=" + gemmRate(median[0]) +
+        ", NCHW FP32 with FP16 storage=" + gemmRate(median[1]) + ", NCHW FP16=" + gemmRate(median[2]) +
+        ", NHWC cooperative=" + gemmRate(median[3]));
+
+    for(size_t index: transformerGemmOrder(median)) {
+      if(median[index] <= 0.0)
+        break;
+      if(index == 3) {
+        if(!validateNHWCPath(nhwcContext, nhwc)) {
+          if(context.logger != nullptr)
+            context.logger->write("Vulkan Transformer NHWC candidate rejected: pipeline or attention validation failed");
+          continue;
+        }
+        config = nhwc;
+        *context.tuningRecords = std::move(nhwcRecords);
+        recordTuning("hgemmCooperativeMatrixNHWC", context);
+        recordTuning("transformerHgemmNHWC", context);
+        return;
+      }
+      auto& scalar = trial[index];
+      if(!VulkanTuner::getGemmTuningCases("xgemm", context.modelInfo, scalar).empty()) {
+        TuningContext winograd = context;
+        winograd.selectedGemmConfig = &scalar;
+        const double rate = scalar.vulkan.shouldUseFP16Compute
+          ? runTuner<Xgemm16Tuner>(winograd, scalar) : runTuner<XgemmTuner>(winograd, scalar);
+        if(rate <= 0.0) {
+          if(context.logger != nullptr)
+            context.logger->write("Vulkan Transformer NCHW candidate rejected: Winograd GEMM validation failed");
+          continue;
+        }
+      }
+      config = scalar;
+      recordTuning("transformerXgemm", context);
+      return;
+    }
+    if(useNHWCMode == enabled_t::True)
+      throw StringError("Vulkan requested NHWC but the model and device failed cooperative NHWC validation");
+    throw StringError("Vulkan Transformer has no validated GEMM path");
   }
 
   struct TransformerDualGemmSwiGLUTuner {
@@ -10659,18 +10913,13 @@ namespace {
       mode.shouldUseFP16Storage = useFP16Mode == enabled_t::True && mode.canUseFP16Storage && mode.canUseFP16Compute;
       mode.shouldUseFP16Compute = useFP16Mode == enabled_t::True && mode.canUseFP16Compute;
     }
-    mode.shouldUseCooperativeMatrix &= mode.canUseCooperativeMatrix &&
-      mode.shouldUseFP16Storage && mode.shouldUseFP16Compute;
-    if(useNHWCMode == enabled_t::True)
-      mode.shouldUseNHWC = true;
-    mode.shouldUseNHWC &= mode.shouldUseCooperativeMatrix &&
-      model.transformerHeadDim > 0 && model.transformerVHeadDim > 0;
-    mode.shouldUseHgemmCooperativeMatrixNCHW &= mode.canUseCooperativeMatrix &&
-      mode.shouldUseFP16Storage && mode.shouldUseFP16Compute;
+    mode.shouldUseCooperativeMatrix &= mode.canUseCooperativeMatrix && mode.shouldUseFP16Storage;
+    mode.shouldUseNHWC &= useNHWCMode != enabled_t::False && mode.shouldUseCooperativeMatrix &&
+      mode.shouldUseFP16Compute && model.transformerHeadDim > 0 && model.transformerVHeadDim > 0;
+    mode.shouldUseHgemmCooperativeMatrixNCHW &= mode.shouldUseCooperativeMatrix && !mode.shouldUseNHWC;
     mode.shouldUseTransformerDualGemmSwiGLU &= mode.shouldUseCooperativeMatrix && mode.shouldUseNHWC;
     mode.shouldUseTransformerCooperativeMatrixNCHW &= mode.canUseCooperativeMatrix && mode.shouldUseFP16Storage;
-    mode.shouldUseTransformerCooperativeMatrixNHWC &= mode.canUseCooperativeMatrix &&
-      mode.shouldUseFP16Storage && mode.shouldUseFP16Compute;
+    mode.shouldUseTransformerCooperativeMatrixNHWC &= mode.shouldUseNHWC;
   }
 }
 
@@ -10702,7 +10951,9 @@ void VulkanTuner::tune(
   bool transformerGemmOnly,
   bool transformerFFNOnly,
   bool transformerResidualOnly,
-  bool transformerPreNormOnly
+  bool transformerPreNormOnly,
+  enabled_t useFP16Mode,
+  enabled_t useNHWCMode
 ) {
   const auto hostStart = std::chrono::steady_clock::now();
   if(device == nullptr)
@@ -10713,6 +10964,14 @@ void VulkanTuner::tune(
     throw StringError("Vulkan attention-only tuning requires a transformer model");
 
   const VulkanParams hardwareParams = VulkanTuner::getHardwareParams(device->info);
+  if(useFP16Mode == enabled_t::True && (!hardwareParams.canUseFP16Storage || !hardwareParams.canUseFP16Compute))
+    throw StringError("Vulkan requested FP16 but the device lacks FP16 storage or compute");
+  if(useNHWCMode == enabled_t::True &&
+     (useFP16Mode == enabled_t::False || !hardwareParams.canUseCooperativeMatrix ||
+      !hardwareParams.canUseFP16Storage || !hardwareParams.canUseFP16Compute ||
+      modelInfo.transformerHeadDim <= 0 || modelInfo.transformerVHeadDim <= 0 ||
+      modelInfo.transformerProjections.empty()))
+    throw StringError("Vulkan requested NHWC but cooperative FP16 Transformer execution is unavailable");
   tunedConfig.vulkan.canUseFP16Storage = hardwareParams.canUseFP16Storage;
   tunedConfig.vulkan.canUseFP16Compute = hardwareParams.canUseFP16Compute;
   tunedConfig.vulkan.canUseCooperativeMatrix = hardwareParams.canUseCooperativeMatrix;
@@ -10832,6 +11091,10 @@ void VulkanTuner::tune(
     VulkanTuner::HgemmCooperativeMatrixNCHWTuner::selectCooperativeMatrixProperties(
       device, tunedConfig.hgemmCooperativeMatrixNCHW
     );
+  // The selected layout and precision govern all execution-dependent profiles.
+  records.clear();
+  initializeTuningRecords(records);
+  tunedConfig.transformerXgemmRoleParams.clear();
   tunedConfig.xgemmDirect.PADA = 1;
   tunedConfig.xgemmDirect.PADB = 1;
   tunedConfig.vulkan.shouldUseFP16Storage = false;
@@ -10863,42 +11126,23 @@ void VulkanTuner::tune(
   }
 
   context.selectedGemmConfig = &tunedConfig;
-  const bool usingCooperativeMatrix = tuneCooperativeMatrices(
-    context,
-    tunedConfig,
-    canUseHgemmCooperativeMatrix,
-    canUseHgemmCooperativeMatrixNCHW
-  );
-  if(usingCooperativeMatrix)
-    runTuner<XgemmDirectTuner>(context, tunedConfig);
-  if(!getTunerGemmTuneCases("xgemm", context).empty()) {
-    const double xgemmCallsPerSecond = runTuner<XgemmTuner>(context, tunedConfig);
-    tunedConfig.xgemm16 = tunedConfig.xgemm;
-    tuneXgemm16(context, tunedConfig, xgemmCallsPerSecond);
-    if(!tunedConfig.vulkan.shouldUseFP16Compute)
-      tuneXgemmStorage(context, tunedConfig, xgemmCallsPerSecond);
+  const bool resnet = modelInfo.transformerProjections.empty();
+  if(resnet)
+    tuneResNetGemm(context, tunedConfig, useFP16Mode != enabled_t::False, useFP16Mode == enabled_t::True,
+      canUseHgemmCooperativeMatrix, canUseHgemmCooperativeMatrixNCHW);
+  else {
+    dummyThread.stopAndJoin();
+    selectTransformerGemm(context, tunedConfig, canUseHgemmCooperativeMatrix, useFP16Mode, useNHWCMode);
   }
-  else if(logger != nullptr)
-    logger->write("Skipping xgemm/xgemm16 tuning: all model Winograd GEMMs use cooperative matrix");
-
-  // Scalar GEMM tuning selects the precision used by the spatial direct GEMM.
-  if(!usingCooperativeMatrix)
-    runTuner<XgemmDirectTuner>(context, tunedConfig);
-  tunedConfig.transformerXgemm = tunedConfig.xgemmDirect;
+  runTuner<XgemmDirectTuner>(context, tunedConfig);
 
   runNonGemmTuners(context, tunedConfig);
   dummyThread.stopAndJoin();
   requireTuningDevice(context, "automatic tuning");
-  tuneTransformerHgemmNHWC(context, tunedConfig);
   tuneTransformerDualGemmSwiGLU(context, tunedConfig);
   tunedConfig.transformerPreNorm = tunedConfig.rmsNorm;
   tuneTransformerPreNorm(context, tunedConfig, false);
   tuneTransformerPreNorm(context, tunedConfig, true);
-  tunedConfig.vulkan.shouldUseNHWC =
-    modelInfo.transformerHeadDim > 0 &&
-    modelInfo.transformerVHeadDim > 0 &&
-    tunedConfig.vulkan.shouldUseCooperativeMatrix;
-  tuneTransformerXgemm(context, tunedConfig);
 
   if(logger != nullptr) {
     logger->write(
@@ -10923,9 +11167,22 @@ void VulkanTuner::tune(
     logger->write("Vulkan tuning total host time: " + Global::doubleToString(hostSeconds) + " sec");
   }
   completeRequiredTuners(context, tunedConfig);
+  tunedConfig.gemmSelectionKey = gemmSelectionKey(
+    context.tuningDeviceInfo, batchSize, nnXLen, nnYLen, modelInfo, useFP16Mode, useNHWCMode
+  );
 }
 
 void VulkanTuner::testTuningCache() {
+  testAssert(selectResNetCooperative(100.0, 0.0, 90.0));
+  testAssert(!selectResNetCooperative(100.0, 0.0, 89.9));
+  testAssert(!selectResNetCooperative(100.0, 160.0, 120.0)); // OpenCL prefers scalar on an adjusted tie.
+  testAssert(selectResNetCooperative(100.0, 160.0, 120.1));
+  testAssert(!selectResNetCooperative(100.0, 160.0, 119.9));
+  testAssert(isFastEnough(120.0, 100.0, RESNET_FP16_RATIO));
+  testAssert(!isFastEnough(119.9, 100.0, RESNET_FP16_RATIO));
+  testAssert(transformerGemmOrder({100.0, 90.0, 102.0, 102.0}).front() == 2);
+  testAssert(transformerGemmOrder({100.0, 90.0, 102.0, 102.1}).front() == 3);
+  testAssert(transformerGemmOrder({100.0, 90.0, 102.0, 0.0}).front() == 2);
   {
     VkPhysicalDeviceLimits limits{};
     limits.maxComputeWorkGroupSize[0] = 128;
@@ -10994,6 +11251,8 @@ void VulkanTuner::testTuningCache() {
   };
   VulkanTuneParams config;
   testAssert(config.isValid());
+  testAssert(defaultFileName("Test GPU", 19, 13, model) ==
+    defaultFileName("Test GPU", 19, 13, model.trunkNumChannels, model.modelVersion));
   testAssert(getGemmTuningCases("xgemmDirect", model, config).empty());
   ModelInfoForTuning convAndDense = model;
   convAndDense.gemmLayers.push_back({64, 96, 3.0, false, GemmTuneCase::Kind::Spatial});
@@ -11051,6 +11310,10 @@ void VulkanTuner::testTuningCache() {
   mode.shouldUseFP16Storage = mode.shouldUseFP16Compute = true;
   mode.shouldUseCooperativeMatrix = mode.shouldUseNHWC = true;
   testAssert(transformerConfig.isValid());
+  testAssert(transformerProjectionsFitNHWC(transformer, transformerConfig));
+  auto unaligned = transformer;
+  unaligned.transformerProjections.front().inChannels++;
+  testAssert(!transformerProjectionsFitNHWC(unaligned, transformerConfig));
   TuningContext transformerContext{nullptr, 4, 19, 19, transformer, false, {}, nullptr, nullptr, true};
   transformerContext.selectedGemmConfig = &transformerConfig;
   transformerContext.tuningRecords = &transformerConfig.tuningRecords;
@@ -11065,6 +11328,12 @@ void VulkanTuner::testTuningCache() {
   testAssert(projectionCases.size() == 2 && projectionCases[0].inChannels == 64 &&
     projectionCases[0].outChannels == 192 && projectionCases[0].weight == 1.0);
   transformer.transformerProjections.push_back({64, 192, true});
+  const auto matched = matchedTransformerCases(transformer);
+  testAssert(matched.size() == 2 && matched[0].weight + matched[1].weight == 3.0);
+  transformerContext.matchedProjectionCases = &matched;
+  const auto matchedNHWC = getTunerGemmTuneCases("hgemmCooperativeMatrixNHWC", transformerContext);
+  testAssert(matchedNHWC.size() == matched.size() && matchedNHWC.front().outChannels == matched.front().outChannels);
+  transformerContext.matchedProjectionCases = nullptr;
   const auto repeatedCases = getGemmTuningCases("transformerXgemm", transformer, transformerConfig);
   testAssert(repeatedCases.size() == 2 && repeatedCases[0].weight == 2.0);
   const auto projectionPlan = makeMeasurementPlan("transformerXgemm", transformerContext);
@@ -11093,10 +11362,17 @@ void VulkanTuner::testTuningCache() {
   testAssert(!config.xgemm.isSimple() && !config.xgemm16.isSimple());
   const auto winogradReference = XgemmTuner::openCLReferenceParams();
   testAssert(winogradReference.SA == 0 && winogradReference.SB == 0 && winogradReference.sharedMemoryBytes(false) == 0);
+  config.gemmSelectionKey = gemmSelectionKey(
+    {}, 4, 19, 19, model, enabled_t::Auto, enabled_t::Auto);
+  testAssert(config.gemmSelectionKey != gemmSelectionKey(
+    {}, 4, 19, 19, transformer, enabled_t::Auto, enabled_t::Auto));
+  testAssert(config.gemmSelectionKey != gemmSelectionKey(
+    {}, 4, 19, 19, model, enabled_t::False, enabled_t::Auto));
   VulkanTuneParams::save(filename, config);
   testAssert(FileUtils::readFile(filename).find(".conditions=") == string::npos);
   VulkanTuneParams loaded = VulkanTuneParams::load(filename);
   testAssert(loaded == config);
+  testAssert(loaded.gemmSelectionKey == config.gemmSelectionKey);
   VulkanTuneParams separate = config;
   separate.transformerXgemm.WGD *= 2;
   testAssert(separate != config);
@@ -11271,10 +11547,6 @@ VulkanTuneParams VulkanTuner::loadOrCreate(
       throw IOError("Vulkan cooperative-matrix configuration is no longer valid for " + filename);
     if(logger != nullptr)
       logger->write("Loaded Vulkan tuning parameters from: " + filename);
-    loaded.vulkan.shouldUseNHWC =
-      modelInfo.transformerHeadDim > 0 &&
-      modelInfo.transformerVHeadDim > 0 &&
-      loaded.vulkan.shouldUseCooperativeMatrix;
     return loaded;
   } catch(const StringError&) {
   }
@@ -11309,6 +11581,12 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
       homeDataDirOverride
     ) + "/" + defaultFileName(gpuName, nnXLen, nnYLen, modelInfo);
 
+  // Preserve the automatic selection and its measured profiles when an override is requested.
+  if(useFP16Mode != enabled_t::Auto || useNHWCMode != enabled_t::Auto)
+    filename += ".fp16-" + useFP16Mode.toString() + ".nhwc-" + useNHWCMode.toString();
+  if(useFP16Mode == enabled_t::False && useNHWCMode == enabled_t::True)
+    throw StringError("Vulkan NHWC requires FP16 storage and compute");
+
   VulkanTuneParams params;
   bool cacheLoaded = false;
   bool cacheNeedsRewrite = false;
@@ -11317,15 +11595,22 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
     VulkanTuneParams& loaded = params;
     if(device != nullptr) {
       const VulkanParams available = VulkanTuner::getHardwareParams(device->info);
+      if(loaded.gemmSelectionKey != gemmSelectionKey(
+           getTuningDeviceInfo(device), DEFAULT_BATCH_SIZE, nnXLen, nnYLen, modelInfo, useFP16Mode, useNHWCMode
+         ))
+        throw IOError("Vulkan GEMM path selection needs tuning for " + filename);
       if(loaded.vulkan.canUseFP16Storage != available.canUseFP16Storage ||
          loaded.vulkan.canUseFP16Compute != available.canUseFP16Compute ||
          loaded.vulkan.canUseCooperativeMatrix != available.canUseCooperativeMatrix ||
          loaded.vulkan.canUseSubgroup != available.canUseSubgroup) {
         throw IOError("Vulkan tuning capabilities changed for " + filename);
       }
-       if((loaded.vulkan.shouldUseCooperativeMatrix &&
+      if((loaded.vulkan.shouldUseNHWC &&
            (!isValidCooperativeMatrixConfig(device->info, loaded.hgemmCooperativeMatrixNHWC) ||
-            !isValidCooperativeMatrixConfig(device->info, loaded.transformerHgemmNHWC))) ||
+            !isValidCooperativeMatrixConfig(device->info, loaded.transformerHgemmNHWC) ||
+            !loaded.vulkan.shouldUseTransformerCooperativeMatrixNHWC)) ||
+         (!loaded.vulkan.shouldUseNHWC && loaded.vulkan.shouldUseCooperativeMatrix &&
+          !isValidCooperativeMatrixConfig(device->info, loaded.hgemmCooperativeMatrix)) ||
          (loaded.vulkan.shouldUseHgemmCooperativeMatrixNCHW &&
           !isValidCooperativeMatrixConfig(device->info, loaded.hgemmCooperativeMatrixNCHW)) ||
          (loaded.vulkan.shouldUseTransformerDualGemmSwiGLU &&
@@ -11360,10 +11645,10 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
     throw StringError("VulkanTuner::loadOrAutoTune: device is null");
   }
   if(!cacheLoaded) {
-    params.vulkan = VulkanTuner::getHardwareParams(device->info);
-    tune(device, DEFAULT_BATCH_SIZE, nnXLen, nnYLen, modelInfo, false, logger, params);
+    params = VulkanTuneParams();
+    tune(device, DEFAULT_BATCH_SIZE, nnXLen, nnYLen, modelInfo, false, logger, params,
+      true, false, false, false, false, false, useFP16Mode, useNHWCMode);
   }
-  const VulkanParams savedMode = params.vulkan;
   applyExecutionMode(params, modelInfo, useFP16Mode, useNHWCMode);
   auto records = params.tuningRecords;
   const size_t originalRecordCount = records.size();
@@ -11379,9 +11664,7 @@ VulkanTuneParams VulkanTuner::loadOrAutoTune(
   context.tuningRecords = &records;
   const auto save = [&]() {
     params.tuningRecords = records;
-    VulkanTuneParams saved = params;
-    saved.vulkan = savedMode;
-    VulkanTuneParams::save(filename, saved);
+    VulkanTuneParams::save(filename, params);
   };
   const bool completed = completeRequiredTuners(context, params, save);
   requireTuningDevice(context, "required tuning");

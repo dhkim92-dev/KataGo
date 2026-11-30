@@ -18,9 +18,6 @@ namespace VulkanTuner {
   constexpr int DEFAULT_BATCH_SIZE = 4;
 
   // Minimum candidate/baseline throughput ratios used to enable optional Vulkan paths.
-  // FP16 Winograd reduces transform, workspace, and pointwise bandwidth, so
-  // its GEMM may be modestly slower in isolation while the network is faster.
-  constexpr double FP16_COMPUTE_MIN_THROUGHPUT_RATIO = 0.85;
   constexpr double FP16_STORAGE_MIN_THROUGHPUT_RATIO = 1.20;
   constexpr double COOPERATIVE_MATRIX_MIN_THROUGHPUT_RATIO = 1.10;
   constexpr double COOPERATIVE_MATRIX_ROPE_ERROR_TOLERANCE = 0.001;
@@ -85,6 +82,7 @@ namespace VulkanTuner {
     double weight;
     bool padOutputForNCHW = false;
     Kind kind = Kind::Spatial;
+    bool packedProjection = false;
   };
 
   struct ModelInfoForTuning {
@@ -189,7 +187,9 @@ namespace VulkanTuner {
     bool transformerGemmOnly = false,
     bool transformerFFNOnly = false,
     bool transformerResidualOnly = false,
-    bool transformerPreNormOnly = false
+    bool transformerPreNormOnly = false,
+    enabled_t useFP16Mode = enabled_t::Auto,
+    enabled_t useNHWCMode = enabled_t::Auto
   );
 
   std::string defaultDirectory(bool makeDir, const std::string& homeDataDirOverride);

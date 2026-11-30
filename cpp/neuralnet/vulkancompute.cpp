@@ -124,7 +124,7 @@ void clearBufferForCompute(VkCommandBuffer commandBuffer, VulkanBuffer* buffer) 
 }
 
 void dispatchPipeline(
-  ComputeHandleInternal* benchmarkHandle,
+  ComputeHandleInternal* handle,
   const VulkanDevice* device,
   const Pipeline* pipeline,
   VkCommandBuffer cb,
@@ -142,10 +142,24 @@ void dispatchPipeline(
   assert(cb != VK_NULL_HANDLE);
   assert(descriptorSet != VK_NULL_HANDLE);
 #ifndef VK_BENCHMARK
-  (void)benchmarkHandle;
   (void)benchmarkName;
   (void)recordBenchmark;
 #endif
+  if(handle != nullptr && handle->recordingDescriptorPool != VK_NULL_HANDLE && pipeline->bindingCount > 0) {
+    // Bind a private copy so that recording another batch can update the layer's descriptor set.
+    VkResult result;
+    VkDescriptorSet recordedSet = vk_helper::allocateDescriptorSet(
+      device, pipeline->descriptorSetLayout, &result, handle->recordingDescriptorPool
+    );
+    CHECK_VK_MSG("Allocate descriptor set for cached evaluation", result);
+    VkCopyDescriptorSet copy = {};
+    copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+    copy.srcSet = descriptorSet;
+    copy.dstSet = recordedSet;
+    copy.descriptorCount = pipeline->bindingCount;
+    vkUpdateDescriptorSets(device->device, 0, nullptr, 1, &copy);
+    descriptorSet = recordedSet;
+  }
   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
   vkCmdBindDescriptorSets(
     cb,
@@ -168,7 +182,7 @@ void dispatchPipeline(
     );
   }
 #ifdef VK_BENCHMARK
-  ComputeHandleInternal* dispatchBenchmarkHandle = recordBenchmark ? benchmarkHandle : nullptr;
+  ComputeHandleInternal* dispatchBenchmarkHandle = recordBenchmark ? handle : nullptr;
   VK_BENCHMARK_START(dispatchBenchmarkHandle, benchmarkName, cb);
 #endif
   vkCmdDispatch(cb, workgroupCountX, workgroupCountY, workgroupCountZ);

@@ -1734,7 +1734,7 @@ struct LocalDimHash {
       bool canUseSubgroup = false;
       bool shouldUseFP16Storage = false;
       bool shouldUseFP16Compute = false;
-      // Generic Winograd HGEMM only. NCHW HGEMM is controlled independently below.
+      // Cooperative Winograd in NCHW, or the model-wide cooperative NHWC path.
       bool shouldUseCooperativeMatrix = false;
       bool shouldUseNHWC = false;
       bool shouldUseHgemmCooperativeMatrixNCHW = false;
@@ -1852,6 +1852,7 @@ struct LocalDimHash {
 
       VulkanParams vulkan;
       std::map<std::string, TuningRecord> tuningRecords;
+      std::string gemmSelectionKey;
       VulkanTuneParams() = default;
       VulkanTuneParams(const VulkanTuneParams& other) = default;
       VulkanTuneParams& operator=(const VulkanTuneParams& other) = default;

@@ -18,7 +18,7 @@ namespace vkcompute {
   void clearBufferForCompute(VkCommandBuffer commandBuffer, VulkanBuffer* buffer);
 
   void dispatchPipeline(
-    ComputeHandleInternal* benchmarkHandle,
+    ComputeHandleInternal* handle,
     const VulkanDevice* device,
     const Pipeline* pipeline,
     VkCommandBuffer cb,
