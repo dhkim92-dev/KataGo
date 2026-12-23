@@ -854,6 +854,78 @@ elseif(USE_BACKEND STREQUAL "EIGEN")
   set(NEURALNET_BACKEND_SOURCES
     neuralnet/eigenbackend.cpp
     )
+elseif(USE_BACKEND STREQUAL "ONNX")
+  message(STATUS "-DUSE_BACKEND=ONNX, using ONNX Runtime backend.")
+  if(BUILD_DISTRIBUTED)
+    message(FATAL_ERROR "BUILD_DISTRIBUTED is not supported with the ONNX backend. Its execution providers and drivers vary widely and can be buggy or unreliable. Use a different backend to contribute to distributed training.")
+  endif()
+  set(NEURALNET_BACKEND_SOURCES
+    neuralnet/onnxbackend.cpp
+    )
+# --------------------------- ROCM backend (AMD GPU / HIP + MIOpen) ---------------------------
+elseif(USE_BACKEND STREQUAL "ROCM")
+  message(STATUS "-DUSE_BACKEND=ROCM, using AMD ROCm backend.")
+
+  if(CMAKE_PREFIX_PATH STREQUAL "" OR NOT DEFINED CMAKE_PREFIX_PATH)
+    # On Windows the pre-project block already required HIP_PATH and appended it to
+    # CMAKE_PREFIX_PATH, so only Linux needs handling here.
+    if(NOT WIN32)
+      # Linux: resolve the real ROCm install prefix, using the same core-<version> vs flat
+      # /opt/rocm resolution as the pre-project block above. This block re-runs it standalone in
+      # case USE_BACKEND wasn't ROCM early enough for that block to have fired.
+      katago_find_rocm_prefix(KATAGO_ROCM_PREFIX)
+      if(KATAGO_ROCM_PREFIX)
+        list(APPEND CMAKE_PREFIX_PATH "${KATAGO_ROCM_PREFIX}")
+        message(STATUS "CMAKE_PREFIX_PATH not given; defaulting to ${KATAGO_ROCM_PREFIX}")
+      endif()
+    endif()
+  endif()
+
+  # Ensure CMAKE_HIP_COMPILER is set BEFORE we run the optional-arch probe and before
+  # enable_language(HIP). The pre-project block normally sets it on both Windows and Linux, so
+  # this is a safety net for a Linux configure where it did not find clang++ then. Must be the
+  # clang++ binary directly, not the hipcc wrapper (CMake rejects hipcc for CMAKE_HIP_COMPILER).
+  if(NOT WIN32 AND NOT CMAKE_HIP_COMPILER)
+    if(NOT KATAGO_CLANGXX_EXECUTABLE)
+      find_program(KATAGO_CLANGXX_EXECUTABLE NAMES clang++ HINTS ${CMAKE_PREFIX_PATH} PATH_SUFFIXES lib/llvm/bin bin)
+    endif()
+    if(KATAGO_CLANGXX_EXECUTABLE)
+      set(CMAKE_HIP_COMPILER "${KATAGO_CLANGXX_EXECUTABLE}" CACHE FILEPATH "" FORCE)
+    endif()
+  endif()
+
+  # Default GPU architectures must be set BEFORE enable_language(HIP).
+  # Users who pass -DCMAKE_HIP_ARCHITECTURES=... on the command line get
+  # exactly that list. Otherwise we default to the broad set KataGo supports:
+  # katago_default_hip_archs()'s required list plus whichever of its optional
+  # (newer/less common) archs this compiler accepts.
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    katago_default_hip_archs(_default_archs)
+    set(CMAKE_HIP_ARCHITECTURES "${_default_archs}" CACHE STRING "Default broad set of AMD GPU targets")
+    message(STATUS "Default CMAKE_HIP_ARCHITECTURES=${CMAKE_HIP_ARCHITECTURES}")
+  else()
+    message(STATUS "User-specified CMAKE_HIP_ARCHITECTURES=${CMAKE_HIP_ARCHITECTURES}")
+  endif()
+
+  enable_language(HIP)
+  set(CMAKE_HIP_STANDARD 17)
+
+  # rocmbackend.cpp, rocmutils.cpp, and rocmhelpers.hip are thin wrappers around
+  # cudaandrocmbackend.inc, cudaandrocmutils.inc, and cudaandrocmhelpers.inc, which are shared
+  # with the CUDA backend (tracked via compiler depfiles, so they do not appear here).
+  # rocmkernels.hip holds the ROCm-only kernels with no CUDA counterpart, and rocmmmagemm.hip the
+  # matrix core GEMMs with fused epilogues (built for every arch, with bodies only where they apply).
+  set(NEURALNET_BACKEND_SOURCES
+    neuralnet/rocmbackend.cpp
+    neuralnet/rocmutils.cpp
+    neuralnet/rocmhelpers.hip
+    neuralnet/rocmkernels.hip
+    neuralnet/rocmmmagemm.hip
+  )
+
+elseif(USE_BACKEND STREQUAL "")
+  message(WARNING "${ColorBoldRed}WARNING: Using dummy neural net backend, intended for non-neural-net testing only, will fail on any code path requiring a neural net. To use neural net, specify -DUSE_BACKEND=CUDA or -DUSE_BACKEND=TENSORRT or -DUSE_BACKEND=OPENCL or -DUSE_BACKEND=EIGEN or -DUSE_BACKEND=ONNX or -DUSE_BACKEND=ROCM to compile with the respective backend.${ColorReset}")
+  set(NEURALNET_BACKEND_SOURCES neuralnet/dummybackend.cpp)
 elseif(USE_BACKEND STREQUAL "VULKAN")
   message(STATUS "-DUSE_BACKEND=VULKAN, using Vulkan backend.")
   set(NEURALNET_BACKEND_SOURCES
@@ -1013,79 +1085,6 @@ elseif(USE_BACKEND STREQUAL "VULKAN")
 
   # Store shader object libraries for linking with katago
   set(VULKAN_SHADER_OBJECT_LIBS ${SHADER_OBJECT_LIBS})
-
-elseif(USE_BACKEND STREQUAL "ONNX")
-  message(STATUS "-DUSE_BACKEND=ONNX, using ONNX Runtime backend.")
-  if(BUILD_DISTRIBUTED)
-    message(FATAL_ERROR "BUILD_DISTRIBUTED is not supported with the ONNX backend. Its execution providers and drivers vary widely and can be buggy or unreliable. Use a different backend to contribute to distributed training.")
-  endif()
-  set(NEURALNET_BACKEND_SOURCES
-    neuralnet/onnxbackend.cpp
-    )
-# --------------------------- ROCM backend (AMD GPU / HIP + MIOpen) ---------------------------
-elseif(USE_BACKEND STREQUAL "ROCM")
-  message(STATUS "-DUSE_BACKEND=ROCM, using AMD ROCm backend.")
-
-  if(CMAKE_PREFIX_PATH STREQUAL "" OR NOT DEFINED CMAKE_PREFIX_PATH)
-    # On Windows the pre-project block already required HIP_PATH and appended it to
-    # CMAKE_PREFIX_PATH, so only Linux needs handling here.
-    if(NOT WIN32)
-      # Linux: resolve the real ROCm install prefix, using the same core-<version> vs flat
-      # /opt/rocm resolution as the pre-project block above. This block re-runs it standalone in
-      # case USE_BACKEND wasn't ROCM early enough for that block to have fired.
-      katago_find_rocm_prefix(KATAGO_ROCM_PREFIX)
-      if(KATAGO_ROCM_PREFIX)
-        list(APPEND CMAKE_PREFIX_PATH "${KATAGO_ROCM_PREFIX}")
-        message(STATUS "CMAKE_PREFIX_PATH not given; defaulting to ${KATAGO_ROCM_PREFIX}")
-      endif()
-    endif()
-  endif()
-
-  # Ensure CMAKE_HIP_COMPILER is set BEFORE we run the optional-arch probe and before
-  # enable_language(HIP). The pre-project block normally sets it on both Windows and Linux, so
-  # this is a safety net for a Linux configure where it did not find clang++ then. Must be the
-  # clang++ binary directly, not the hipcc wrapper (CMake rejects hipcc for CMAKE_HIP_COMPILER).
-  if(NOT WIN32 AND NOT CMAKE_HIP_COMPILER)
-    if(NOT KATAGO_CLANGXX_EXECUTABLE)
-      find_program(KATAGO_CLANGXX_EXECUTABLE NAMES clang++ HINTS ${CMAKE_PREFIX_PATH} PATH_SUFFIXES lib/llvm/bin bin)
-    endif()
-    if(KATAGO_CLANGXX_EXECUTABLE)
-      set(CMAKE_HIP_COMPILER "${KATAGO_CLANGXX_EXECUTABLE}" CACHE FILEPATH "" FORCE)
-    endif()
-  endif()
-
-  # Default GPU architectures must be set BEFORE enable_language(HIP).
-  # Users who pass -DCMAKE_HIP_ARCHITECTURES=... on the command line get
-  # exactly that list. Otherwise we default to the broad set KataGo supports:
-  # katago_default_hip_archs()'s required list plus whichever of its optional
-  # (newer/less common) archs this compiler accepts.
-  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    katago_default_hip_archs(_default_archs)
-    set(CMAKE_HIP_ARCHITECTURES "${_default_archs}" CACHE STRING "Default broad set of AMD GPU targets")
-    message(STATUS "Default CMAKE_HIP_ARCHITECTURES=${CMAKE_HIP_ARCHITECTURES}")
-  else()
-    message(STATUS "User-specified CMAKE_HIP_ARCHITECTURES=${CMAKE_HIP_ARCHITECTURES}")
-  endif()
-
-  enable_language(HIP)
-  set(CMAKE_HIP_STANDARD 17)
-
-  # rocmbackend.cpp, rocmutils.cpp, and rocmhelpers.hip are thin wrappers around
-  # cudaandrocmbackend.inc, cudaandrocmutils.inc, and cudaandrocmhelpers.inc, which are shared
-  # with the CUDA backend (tracked via compiler depfiles, so they do not appear here).
-  # rocmkernels.hip holds the ROCm-only kernels with no CUDA counterpart, and rocmmmagemm.hip the
-  # matrix core GEMMs with fused epilogues (built for every arch, with bodies only where they apply).
-  set(NEURALNET_BACKEND_SOURCES
-    neuralnet/rocmbackend.cpp
-    neuralnet/rocmutils.cpp
-    neuralnet/rocmhelpers.hip
-    neuralnet/rocmkernels.hip
-    neuralnet/rocmmmagemm.hip
-  )
-
-elseif(USE_BACKEND STREQUAL "")
-  message(WARNING "${ColorBoldRed}WARNING: Using dummy neural net backend, intended for non-neural-net testing only, will fail on any code path requiring a neural net. To use neural net, specify -DUSE_BACKEND=CUDA or -DUSE_BACKEND=TENSORRT or -DUSE_BACKEND=OPENCL or -DUSE_BACKEND=EIGEN or -DUSE_BACKEND=ONNX or -DUSE_BACKEND=ROCM to compile with the respective backend.${ColorReset}")
-  set(NEURALNET_BACKEND_SOURCES neuralnet/dummybackend.cpp)
 else()
   message(FATAL_ERROR "Unrecognized backend: " ${USE_BACKEND})
 endif()
@@ -1957,31 +1956,6 @@ elseif(USE_BACKEND STREQUAL "EIGEN")
       message(STATUS "Found Eigen3 at ${EIGEN3_INCLUDE_DIRS}")
     endif()
   endif()
-elseif(USE_BACKEND STREQUAL "VULKAN")
-  if ( VULKAN_API_DEBUG STREQUAL "1" )
-    message(STATUS "VULKAN_API_DEBUG is set, enabling Vulkan API debug layers.")
-    target_compile_definitions(katago PRIVATE VULKAN_API_DEBUG)
-  endif()
-  if ( VK_BENCHMARK STREQUAL "1" )
-    message(STATUS "VK_BENCHMARK is set, enabling Vulkan shader timestamp benchmarking.")
-    target_compile_definitions(katago PRIVATE VK_BENCHMARK)
-  endif()
-  if ( VK_DUMP_BUFFER STREQUAL "1" )
-    message(STATUS "VK_DUMP_BUFFER is set, enabling Vulkan buffer dumping.")
-    target_compile_definitions(katago PRIVATE VK_DUMP_BUFFER)
-  endif()
-  target_compile_definitions(katago PRIVATE USE_VULKAN_BACKEND)
-  target_compile_definitions(katago PRIVATE VULKAN_HAS_NV2_SHADER=$<BOOL:${VULKAN_HAS_NV2_SHADER}>)
-  find_package(Vulkan REQUIRED)
-  ## Important! VMA required.
-  MESSAGE(STATUS "Found Vulkan SDK at ${Vulkan_INCLUDE_DIRS}")
-  set(VMA_DIR "${CMAKE_SOURCE_DIR}/external/vulkan")
-  target_include_directories(katago PRIVATE ${Vulkan_INCLUDE_DIRS} ${VMA_DIR})
-  target_link_libraries(katago Vulkan::Vulkan)
-  # Link shader object libraries containing embedded SPIR-V bytecode
-  foreach(_obj_lib IN LISTS VULKAN_SHADER_OBJECT_LIBS)
-    target_link_libraries(katago $<TARGET_OBJECTS:${_obj_lib}>)
-  endforeach()
 elseif(USE_BACKEND STREQUAL "ONNX")
   target_compile_definitions(katago PRIVATE USE_ONNX_BACKEND)
 
@@ -2031,6 +2005,31 @@ elseif(USE_BACKEND STREQUAL "ONNX")
   endif()
 elseif(USE_BACKEND STREQUAL "")
   target_compile_definitions(katago PRIVATE USE_DUMMY_BACKEND)
+elseif(USE_BACKEND STREQUAL "VULKAN")
+  if ( VULKAN_API_DEBUG STREQUAL "1" )
+    message(STATUS "VULKAN_API_DEBUG is set, enabling Vulkan API debug layers.")
+    target_compile_definitions(katago PRIVATE VULKAN_API_DEBUG)
+  endif()
+  if ( VK_BENCHMARK STREQUAL "1" )
+    message(STATUS "VK_BENCHMARK is set, enabling Vulkan shader timestamp benchmarking.")
+    target_compile_definitions(katago PRIVATE VK_BENCHMARK)
+  endif()
+  if ( VK_DUMP_BUFFER STREQUAL "1" )
+    message(STATUS "VK_DUMP_BUFFER is set, enabling Vulkan buffer dumping.")
+    target_compile_definitions(katago PRIVATE VK_DUMP_BUFFER)
+  endif()
+  target_compile_definitions(katago PRIVATE USE_VULKAN_BACKEND)
+  target_compile_definitions(katago PRIVATE VULKAN_HAS_NV2_SHADER=$<BOOL:${VULKAN_HAS_NV2_SHADER}>)
+  find_package(Vulkan REQUIRED)
+  ## Important! VMA required.
+  MESSAGE(STATUS "Found Vulkan SDK at ${Vulkan_INCLUDE_DIRS}")
+  set(VMA_DIR "${CMAKE_SOURCE_DIR}/external/vulkan")
+  target_include_directories(katago PRIVATE ${Vulkan_INCLUDE_DIRS} ${VMA_DIR})
+  target_link_libraries(katago Vulkan::Vulkan)
+  # Link shader object libraries containing embedded SPIR-V bytecode
+  foreach(_obj_lib IN LISTS VULKAN_SHADER_OBJECT_LIBS)
+    target_link_libraries(katago $<TARGET_OBJECTS:${_obj_lib}>)
+  endforeach()
 endif()
 
 # The TensorRT and ONNX backends both build their network by emitting an ONNX ModelProto with
@@ -2366,11 +2365,6 @@ endif()
 
 target_include_directories(katago PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 
-# Link Vulkan shader objects if building with Vulkan backend
-if(USE_BACKEND STREQUAL "VULKAN" AND DEFINED VULKAN_SHADER_OBJECTS)
-  target_sources(katago PRIVATE ${VULKAN_SHADER_OBJECTS})
-  message(STATUS "Linking Vulkan shader objects with katago")
-endif()
 # On Windows ROCm builds, clang compiles host code against MSVC-compatibility headers
 # that require Windows SDK ucrt/shared/um headers.
 if(WIN32 AND USE_BACKEND STREQUAL "ROCM")
@@ -2406,4 +2400,10 @@ if(WIN32 AND USE_BACKEND STREQUAL "ROCM")
       )
     endif()
   endif()
+endif()
+
+# Link Vulkan shader objects if building with Vulkan backend
+if(USE_BACKEND STREQUAL "VULKAN" AND DEFINED VULKAN_SHADER_OBJECTS)
+  target_sources(katago PRIVATE ${VULKAN_SHADER_OBJECTS})
+  message(STATUS "Linking Vulkan shader objects with katago")
 endif()
