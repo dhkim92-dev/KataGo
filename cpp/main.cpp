@@ -284,6 +284,8 @@ int Version::getBackendCodeForTrainingData() {
   return 7;
 #elif defined(USE_DUMMY_BACKEND)
   return 8;
+#elif defined(USE_VULKAN_BACKEND)
+  return 9;
 #else
   #error "No training data backend code for this backend, add one to Version::getBackendCodeForTrainingData"
 #endif
@@ -316,6 +318,8 @@ string Version::getKataGoVersionFullInfo() {
   out << "Using Eigen(CPU) backend" << endl;
 #elif defined(USE_ONNX_BACKEND)
   out << "Using ONNX Runtime backend" << endl;
+#elif defined(USE_VULKAN_BACKEND)
+  out << "Using Vulkan backend" << endl;
 #else
   out << "Using dummy backend" << endl;
 #endif
@@ -356,6 +360,8 @@ string Version::getGitRevisionWithBackend() {
   s += "-eigen";
 #elif defined(USE_ONNX_BACKEND)
   s += "-onnx";
+#elif defined(USE_VULKAN_BACKEND)
+  s += "-vulkan";
 #else
   s += "-dummy";
 #endif
