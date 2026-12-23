@@ -165,7 +165,6 @@ int MainCmds::tuner(const vector<string>& args) {
   enabled_t testFP16ComputeMode;
   enabled_t testFP16TensorCoresMode;
   int batchSize;
-  int winograd3x3TileSize;
   bool full;
   bool verboseErrors;
   bool verboseTuner;
@@ -183,7 +182,6 @@ int MainCmds::tuner(const vector<string>& args) {
     TCLAP::ValueArg<string> testFP16ComputeArg("","testFP16Compute","Test FP16 compute? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
     TCLAP::ValueArg<string> testFP16TensorCoresArg("","testFP16TensorCores","Test FP16 tensor cores? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
     TCLAP::ValueArg<int> batchSizeArg("","batchsize","Batch size to tune for",false,OpenCLTuner::DEFAULT_BATCH_SIZE,"INT");
-    TCLAP::ValueArg<int> winograd3x3TileSizeArg("","winograd3x3tilesize","Batch size to tune for",false,OpenCLTuner::DEFAULT_WINOGRAD_3X3_TILE_SIZE,"INT");
     TCLAP::SwitchArg fullArg("","full","Test more possible configurations");
     TCLAP::SwitchArg verboseErrorsArg("","verboseErrors","Verbosely print out errors for configurations that fail");
     TCLAP::SwitchArg verboseTunerArg("","verboseTuner","Verbosely print out tuner results even if they don't improve the best");
@@ -215,7 +213,6 @@ int MainCmds::tuner(const vector<string>& args) {
     testFP16ComputeStr = testFP16ComputeArg.getValue();
     testFP16TensorCoresStr = testFP16TensorCoresArg.getValue();
     batchSize = batchSizeArg.getValue();
-    winograd3x3TileSize = winograd3x3TileSizeArg.getValue();
     full = fullArg.getValue();
     verboseErrors = verboseErrorsArg.getValue();
     verboseTuner = verboseTunerArg.getValue();
@@ -243,7 +240,7 @@ int MainCmds::tuner(const vector<string>& args) {
       for(int i = 0; i<pieces.size(); i++) {
         bool suc = Global::tryStringToInt(Global::trim(pieces[i]),parsed);
         if(!suc) {
-          cerr << "Error: Could not parse -gpus as a comma-separated integer list: " << parsed << endl;
+          cerr << "Error: Could not parse -gpus as a comma-separated integer list: " << gpuIdxsStr << endl;
           return 1;
         }
         if(parsed < 0) {
@@ -283,6 +280,24 @@ int MainCmds::tuner(const vector<string>& args) {
   if(gpuIdxs.size() == 0) {
     for(int i = 0; i<allDeviceInfos.size(); i++) {
       gpuIdxs.push_back(allDeviceInfos[i].gpuIdx);
+    }
+  }
+
+  //Each GPU model is tuned separately, but -output names a single file, and openclTunerFile uses a single file for
+  //all GPUs. So with -output, tuning a second model would start from and then overwrite the first model's results.
+  if(outputFileFromArg != "") {
+    set<string> gpuNames;
+    for(int gpuIdx: gpuIdxs) {
+      for(const DeviceInfo& info: allDeviceInfos) {
+        if(info.gpuIdx == gpuIdx)
+          gpuNames.insert(info.name);
+      }
+    }
+    if(gpuNames.size() > 1) {
+      cerr << "Error: -output can only be used when tuning GPUs of a single model, but the GPUs to tune include: "
+           << Global::concat(gpuNames, ", ") << endl;
+      cerr << "Use -gpus to select GPUs of one model, or omit -output to save each model's results to its own default file." << endl;
+      return 1;
     }
   }
 
@@ -342,7 +357,7 @@ int MainCmds::tuner(const vector<string>& args) {
       testFP16TensorCoresMode,
       modelInfo,
       full,
-      winograd3x3TileSize,
+      OpenCLTuner::DEFAULT_WINOGRAD_3X3_TILE_SIZE,
       &logger,
       cout,
       verboseErrors,
